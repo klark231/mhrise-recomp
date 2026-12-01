@@ -652,6 +652,7 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
       open_live_read(resident_vm.get(), *resident_frame);
       mod_lua::install_app_entries(p.main, *resident_metadata);
       add_quests(resident_vm.get(), p.script.parent_path());
+      mod_lua::fix_wide_map(resident_vm.get());
       load_scripts(resident_vm.get(), p.script.parent_path() / "autorun");
       auto live = p.script.parent_path() / "live";
       if (fs::exists(live))
