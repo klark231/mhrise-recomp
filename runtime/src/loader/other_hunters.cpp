@@ -7,8 +7,8 @@
 // Palamute component. Once a second they're found and their trees walked again; every frame, "No effects" switches off
 // the via.effect.EffectPlayer components found there, and "Simple" also stops each GameObject in them from drawing
 // (DrawSelf) and puts a marker in the player's colour where each one stands, drawn on the MOD UI's overlay (always
-// there in the Lua builds, menu open or not): for a hunter a cone with the player's name, as Frontier does (a ball
-// over a point down to the feet), for a Palico a cat's head with pointed ears, for a Palamute a dog's with hanging
+// there in the Lua builds, menu open or not): for a hunter a head and shoulders with the player's name (as Frontier's
+// simple display marks them, a figure over a point down to the feet), for a Palico a cat's head with pointed ears, for a Palamute a dog's with hanging
 // ears. Whatever was switched off is switched back on when the option goes back to Full or it leaves.
 
 #include "loader/other_hunters.h"
@@ -236,6 +236,18 @@ local function circle(x, y, r, colour) pcall(draw.filled_circle, x, y, r, colour
 local function tri(ax, ay, bx, by, cx, cy, colour) pcall(draw.filled_quad, ax, ay, bx, by, cx, cy, cx, cy, colour) end
 local function quad(ax, ay, bx, by, cx, cy, dx, dy, colour) pcall(draw.filled_quad, ax, ay, bx, by, cx, cy, dx, dy, colour) end
 
+-- A hunter: a round head over a pair of shoulders, like the buddies' heads
+local function hunter(x, y, r, colour)
+    local o = math.max(1.5, r * 0.12)
+    quad(x - 0.62 * r - o, y + 0.95 * r - o, x + 0.62 * r + o, y + 0.95 * r - o, x + 1.3 * r + o, y + 2.25 * r + o,
+         x - 1.3 * r - o, y + 2.25 * r + o, OUTLINE)
+    circle(x, y, r + o, OUTLINE)
+    quad(x - 0.62 * r, y + 0.95 * r, x + 0.62 * r, y + 0.95 * r, x + 1.3 * r, y + 2.25 * r, x - 1.3 * r, y + 2.25 * r, colour)
+    circle(x, y, r, colour)
+    circle(x - 0.38 * r, y - 0.05 * r, r * 0.14, OUTLINE)
+    circle(x + 0.38 * r, y - 0.05 * r, r * 0.14, OUTLINE)
+end
+
 -- A Palico: a round head with two pointed ears and two eyes
 local function cat(x, y, r, colour)
     local o = math.max(1.5, r * 0.12)
@@ -288,13 +300,14 @@ re.on_frame(function()
                 local size = fy - ty
                 local colour = COLOURS[e.owner] or 0xF0FFFFFF
                 if e.kind == "hunter" then
-                    -- (as in Frontier: a ball over a point down to the feet)
-                    local r = size * 0.13
-                    circle(tx, ty + r, r, colour)
-                    local top = ty + r * 2.15
-                    tri(tx - r * 1.05, top, tx + r * 1.05, top, fx, fy, colour)
+                    -- (the head and shoulders over a small point down to the feet, the name above)
+                    local r = size * 0.16
+                    local cy = ty + r
+                    hunter(tx, cy, r, colour)
+                    local top = cy + r * 2.25
+                    tri(fx - r * 0.45, top, fx + r * 0.45, top, fx, fy, colour)
                     local name = names[e.owner]
-                    if name then label(name, tx, ty - 2) end
+                    if name then label(name, tx, ty - 4) end
                 else
                     -- (the head floating over a small point down to the feet)
                     local r = size * 0.22

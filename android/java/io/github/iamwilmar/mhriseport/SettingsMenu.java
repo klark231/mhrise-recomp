@@ -426,11 +426,11 @@ final class SettingsMenu {
                 new String[] {null, "effects_lower", "effects_lowest"});
         exclusive(tr("Other hunters (experimental)", "其他猎人（实验性）"),
                 tr("In multiplayer, what's drawn of the other players and their buddies. No effects: without their attack "
-                        + "and skill effects. Simple: like Frontier's simple team display, each hunter a cone in their "
+                        + "and skill effects. Simple: like Frontier's simple team display, each hunter a figure in their "
                         + "player colour with their name, each Palico a cat's head and each Palamute a dog's. Only the "
                         + "picture changes: they play and hit as before. Applies at once.",
                         "多人游戏中其他玩家及其随从的显示方式。无特效：不显示其攻击和技能特效。"
-                        + "简易：类似 Frontier 的简易队伍显示，猎人显示为玩家颜色的圆锥并带有名字，随从猫显示为猫头，随从犬显示为狗头。"
+                        + "简易：类似 Frontier 的简易队伍显示，猎人显示为玩家颜色的人形标记并带有名字，随从猫显示为猫头，随从犬显示为狗头。"
                         + "仅影响画面，其他玩家的行动与攻击照常。立即生效。"),
                 new String[] {tr("Full", "完整"), tr("No effects", "无特效"), tr("Simple", "简易")},
                 new String[] {null, "other_hunters_no_effects", "other_hunters_hidden"});
