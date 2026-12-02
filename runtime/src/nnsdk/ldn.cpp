@@ -69,6 +69,7 @@
 #include <vector>
 
 #include "nnsdk/activity.h"
+#include "nnsdk/ini.h"
 #include "nnsdk/ldn_net.h"
 #include "nnsdk/os.h"
 #include "nnsdk/types.h"
@@ -395,7 +396,9 @@ std::vector<uint8_t> server_header(const std::array<uint8_t, 16>& room, uint16_t
 
 // ---- link frames ------------------------------------------------------------------------------------------------------
 
-enum : uint8_t { kHello = 1, kWelcome = 2, kInfoFrame = 3, kData = 4, kBye = 5, kLinkPing = 6, kReject = 7 };
+// (kLinkPing carries the sender's clock, 8 bytes, and kLinkPong sends it back, for the round trip in the network
+// probe; an older build sends its pings empty and ignores pongs)
+enum : uint8_t { kHello = 1, kWelcome = 2, kInfoFrame = 3, kData = 4, kBye = 5, kLinkPing = 6, kReject = 7, kLinkPong = 8 };
 constexpr size_t kDataHeader = 12;
 constexpr int64_t kLinkPingMs = 10000, kLinkSilenceMs = 30000;
 
@@ -417,11 +420,22 @@ struct Link {
     sockaddr_in udp_to{};
     std::atomic<bool> udp_route{false};
     std::atomic<int64_t> udp_heard{0}, udp_heard_by_peer{0};
+    // The network probe's counts (Debug → Network probe): game packets each way by TCP and UDP, bytes, the longest
+    // silence from the other end, the round trip and the slowest TCP send since its last line
+    std::atomic<uint32_t> in_tcp{0}, in_udp{0}, out_tcp{0}, out_udp{0};
+    std::atomic<uint64_t> in_bytes{0}, out_bytes{0};
+    std::atomic<int64_t> last_in{0}, max_gap{0}, rtt{-1}, rtt_max{0}, send_max{0};
+    int64_t probe_next = 0;
+    bool probe_udp = false;
 
     bool send(uint8_t type, const std::vector<uint8_t>& payload) {
         const std::vector<uint8_t> f = make_frame(type, payload);
         std::lock_guard lock(send_mutex);
-        if (!open || !send_all(fd, f.data(), f.size())) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = open && send_all(fd, f.data(), f.size());
+        const int64_t took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (took > send_max.load()) send_max = took;
+        if (!ok) {
             open = false;
             return false;
         }
@@ -543,6 +557,70 @@ int64_t now_ms() {
         .count();
 }
 
+// Anything heard from the other end, for the probe's longest silence
+void note_in(Link& l, bool udp, size_t bytes) {
+    const int64_t now = now_ms(), last = l.last_in.exchange(now);
+    if (last && now - last > l.max_gap.load()) l.max_gap = now - last;
+    if (bytes) (udp ? l.in_udp : l.in_tcp)++, l.in_bytes += bytes;
+}
+
+std::vector<uint8_t> ping_payload() {
+    std::vector<uint8_t> p;
+    add64(p, static_cast<uint64_t>(now_ms()));
+    return p;
+}
+
+// Debug → Network probe (net_probe in mhr.ini), looked at every 5 s
+bool probe_on() {
+    static std::atomic<int64_t> next{0};
+    static std::atomic<bool> on{false};
+    const int64_t now = now_ms();
+    if (now >= next.load()) {
+        on = nnsdk::ini::on("net_probe");
+        next = now + 5000;
+    }
+    return on;
+}
+
+// A ping or pong on a link (both ends): a timed ping is answered, a pong gives the round trip
+void ping_frame(Link& l, uint8_t type, const std::vector<uint8_t>& p) {
+    if (p.size() != 8) return;
+    if (type == kLinkPing) {
+        l.send(kLinkPong, p);
+        return;
+    }
+    const int64_t rtt = now_ms() - static_cast<int64_t>(get64(p.data()));
+    if (rtt < 0 || rtt > 120000) return;
+    l.rtt = rtt;
+    if (rtt > l.rtt_max.load()) l.rtt_max = rtt;
+}
+
+bool udp_usable(const Link& l);
+
+// Every 5 s with the probe on, one line per link: what went each way and how, the longest silence, the round trip,
+// the slowest send, and whether UDP works (a change of that is logged at once)
+void probe_tick(Link& l, const char* who) {
+    if (!probe_on()) return;
+    const int64_t now = now_ms();
+    const bool udp = udp_usable(l);
+    if (udp != l.probe_udp) {
+        printf("[netprobe] %s: game packets now by %s\n", who, udp ? "UDP" : "TCP (UDP not getting through)");
+        l.probe_udp = udp;
+    }
+    if (now < l.probe_next) return;
+    const bool first = !l.probe_next;
+    l.probe_next = now + 5000;
+    if (first) return;
+    const int64_t quiet = l.last_in.load() ? now - l.last_in.load() : -1;
+    printf("[netprobe] %s: in %u tcp + %u udp (%llu KB), out %u tcp + %u udp (%llu KB); round trip %lld ms (worst %lld), "
+           "longest silence %lld ms (now %lld), slowest send %lld ms\n",
+           who, l.in_tcp.exchange(0), l.in_udp.exchange(0), static_cast<unsigned long long>(l.in_bytes.exchange(0) >> 10),
+           l.out_tcp.exchange(0), l.out_udp.exchange(0), static_cast<unsigned long long>(l.out_bytes.exchange(0) >> 10),
+           static_cast<long long>(l.rtt.load()), static_cast<long long>(l.rtt_max.exchange(0)),
+           static_cast<long long>(l.max_gap.exchange(0)), static_cast<long long>(quiet),
+           static_cast<long long>(l.send_max.exchange(0)));
+}
+
 bool udp_usable(const Link& l) {
     const int64_t now = now_ms();
     return l.udp_route && now - l.udp_heard.load() < kUdpSilenceMs && now - l.udp_heard_by_peer.load() < kUdpSilenceMs;
@@ -573,7 +651,12 @@ bool udp_send(Link& l, uint8_t kind, const uint8_t* body, size_t size) {
 
 // A DATA frame's bytes to the other end: by UDP when it's working, else down the link
 void send_data(Link& l, const std::vector<uint8_t>& f) {
-    if (f.size() <= kDataHeader + kUdpMaxGameBytes && udp_usable(l) && udp_send(l, kUdpData, f.data(), f.size())) return;
+    l.out_bytes += f.size();
+    if (f.size() <= kDataHeader + kUdpMaxGameBytes && udp_usable(l) && udp_send(l, kUdpData, f.data(), f.size())) {
+        l.out_udp++;
+        return;
+    }
+    l.out_tcp++;
     l.send(kData, f);
 }
 
@@ -647,6 +730,7 @@ void udp_loop(int fd, uint64_t generation, bool host) {
         link->udp_heard = now_ms();
         const uint8_t* p = buf.data() + kUdpHeader;
         const size_t size = static_cast<size_t>(n) - kUdpHeader;
+        note_in(*link, true, kind == kUdpData ? size : 0);
         if (kind == kUdpHello) {
             if (size >= 1 && p[0]) link->udp_heard_by_peer = now_ms();
             continue;
@@ -817,10 +901,13 @@ void host_serve(int fd, uint64_t generation, uint32_t relay_pair, uint64_t relay
     int64_t last_ping = now_ms(), last_heard = now_ms();
     link->why = "the network closed";
     while (g_generation == generation && link->open) {
-        if (now_ms() - last_ping > kLinkPingMs) {
-            link->send(kLinkPing, {});
+        if (now_ms() - last_ping > (probe_on() ? 2000 : kLinkPingMs)) {
+            link->send(kLinkPing, ping_payload());
             last_ping = now_ms();
         }
+        char who[24];
+        snprintf(who, sizeof who, "player %d", link->node);
+        probe_tick(*link, who);
         pollfd pf{fd, POLLIN, 0};
         if (poll(&pf, 1, 1000) == 0) {
             if (now_ms() - last_heard > kLinkSilenceMs) {
@@ -834,6 +921,8 @@ void host_serve(int fd, uint64_t generation, uint32_t relay_pair, uint64_t relay
             break;
         }
         last_heard = now_ms();
+        note_in(*link, false, type == kData ? p.size() : 0);
+        if (type == kLinkPing || type == kLinkPong) ping_frame(*link, type, p);
         if (type == kData && p.size() >= kDataHeader)
             host_route(link, link->address, get16(p.data() + 4), get32(p.data() + 6), get16(p.data() + 10),
                        p.data() + kDataHeader, p.size() - kDataHeader);
@@ -1030,10 +1119,11 @@ void station_run(std::shared_ptr<Link> link, uint64_t generation) {
     const char* why = "a send failed";
     int64_t last_ping = now_ms(), last_heard = now_ms();
     while (g_generation == generation && link->open) {
-        if (now_ms() - last_ping > kLinkPingMs) {
-            link->send(kLinkPing, {});
+        if (now_ms() - last_ping > (probe_on() ? 2000 : kLinkPingMs)) {
+            link->send(kLinkPing, ping_payload());
             last_ping = now_ms();
         }
+        probe_tick(*link, "host");
         pollfd pf{link->fd, POLLIN, 0};
         if (poll(&pf, 1, 1000) == 0) {
             if (link->version >= kLinkVersion && now_ms() - last_heard > kLinkSilenceMs) {  // (an older host never pings)
@@ -1047,6 +1137,8 @@ void station_run(std::shared_ptr<Link> link, uint64_t generation) {
             break;
         }
         last_heard = now_ms();
+        note_in(*link, false, type == kData ? p.size() : 0);
+        if (type == kLinkPing || type == kLinkPong) ping_frame(*link, type, p);
         if (type == kData && p.size() >= kDataHeader) {
             deliver(get32(p.data()), get16(p.data() + 4), get16(p.data() + 10), p.data() + kDataHeader,
                     p.size() - kDataHeader);
@@ -1437,6 +1529,7 @@ Result OpenAccessPoint() {
 
 Result CloseAccessPoint() {
     const int s = g_state.load();
+    if (s == State_AccessPointCreated) printf("[ldn] the game closed its network (CloseAccessPoint)\n");
     if (s == State_AccessPoint || s == State_AccessPointCreated) {
         leave(true);
         set_state(State_Initialized);
@@ -1452,6 +1545,7 @@ Result OpenStation() {
 
 Result CloseStation() {
     const int s = g_state.load();
+    if (s == State_StationConnected) printf("[ldn] the game left the host's network (CloseStation)\n");
     if (s == State_Station || s == State_StationConnected) {
         leave(true);
         set_state(State_Initialized);
@@ -1470,6 +1564,7 @@ Result CreateNetworkPrivate(const NetworkConfig& config, const SecurityConfig& s
 
 Result DestroyNetwork() {
     if (g_state.load() != State_AccessPointCreated) return ResultSuccess;
+    printf("[ldn] the game ended its network (DestroyNetwork)\n");
     leave(true);
     set_state(State_AccessPoint);
     return ResultSuccess;
@@ -1500,6 +1595,9 @@ Result Reject(Ipv4Address address) {
         for (auto& l : g_links)
             if (l->address == address.raw) link = l;
     }
+    // (the game drops a player itself when it stops hearing them: with the link still up, that's its own timeout)
+    printf("[ldn] the game dropped %u.%u.%u.%u (Reject)%s\n", address.raw >> 24, address.raw >> 16 & 255,
+           address.raw >> 8 & 255, address.raw & 255, link && link->open ? ", its link still up" : "");
     if (link) {
         link->send(kBye, {1, 0, 0, 0});
         link->close();
@@ -1524,6 +1622,7 @@ Result ConnectPrivate(const NetworkConfig&, const SecurityConfig&, const Securit
 
 Result Disconnect() {
     if (g_state.load() == State_StationConnected) {
+        printf("[ldn] the game disconnected from the host (Disconnect)\n");
         leave(true);
         g_disconnect_reason = DisconnectReason_User;
         set_state(State_Station);

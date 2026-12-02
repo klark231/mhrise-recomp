@@ -42,6 +42,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     static native void nativeTextAnswer(int serial, String text);
     // What Android's Back does (1: opens the settings, 0: it is "-" for the game), to the loader
     static native void nativeTurbo(boolean on);
+    static native void nativeNetEvent(String text);
     // Load after the NativeActivity has configured the game paths and driver environment.
     private static final class RuntimeLifecycle {
         static { System.loadLibrary("nnsdk"); }
@@ -244,12 +245,67 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         } catch (RuntimeException e) {
             lanLock = null;  // (without it the search still asks the addresses typed in)
         }
+        watchNetwork();
         pad.setRedrawFps(touchFps());
         luaAtLaunch = luaScripts();
         pad.setModsAvailable(luaAtLaunch);
         // La ventana del juego tiene que estar puesta para colgarle el panel: después del primer paso por la cola.
         getWindow().getDecorView().post(this::showPad);
         showSaveMessage();
+    }
+
+    // Debug → Network probe: the phone's own network changes into the log next to the links' lines (ldn.cpp), to tell a
+    // dropped player's Wi-Fi blip or switch to mobile data from a problem in the link. Only what changed: the network
+    // in use, whether it reaches the internet, and the signal when it moves by 10 or more.
+    private android.net.ConnectivityManager.NetworkCallback netWatch;
+    private String netLast = "";
+    private int netSignal = Integer.MIN_VALUE;
+
+    private void watchNetwork() {
+        File folder = SettingsMenu.gameFolder(this);
+        if (folder == null || !new Ini(folder).on("net_probe")) return;
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        netWatch = new android.net.ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(android.net.Network network) {
+                nativeNetEvent("network up: " + network);
+            }
+
+            @Override
+            public void onLost(android.net.Network network) {
+                nativeNetEvent("network lost: " + network);
+                netLast = "";
+            }
+
+            @Override
+            public void onCapabilitiesChanged(android.net.Network network, android.net.NetworkCapabilities caps) {
+                String kind = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi"
+                        : caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ? "mobile data"
+                        : caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) ? "VPN" : "other";
+                boolean internet = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                String now = kind + (internet ? "" : ", no internet");
+                int signal = caps.getSignalStrength();
+                boolean moved = signal != android.net.NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED
+                        && (netSignal == Integer.MIN_VALUE || Math.abs(signal - netSignal) >= 10);
+                if (now.equals(netLast) && !moved) return;
+                netLast = now;
+                if (moved) netSignal = signal;
+                nativeNetEvent("network " + network + ": " + now
+                        + (signal != android.net.NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED ? ", signal " + signal + " dBm" : "")
+                        + ", " + caps.getLinkDownstreamBandwidthKbps() / 1000 + " Mbps down");
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(android.net.Network network, android.net.LinkProperties link) {
+                nativeNetEvent("network " + network + ": interface " + link.getInterfaceName());
+            }
+        };
+        try {
+            cm.registerDefaultNetworkCallback(netWatch);
+        } catch (RuntimeException e) {
+            netWatch = null;
+        }
     }
 
     private static final String[] EXIT_REASONS = {"unknown", "the game closed itself", "killed by a signal",
@@ -451,6 +507,12 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         RuntimeLifecycle.update(false, true);
         if (inputs != null) inputs.unregisterInputDeviceListener(padListener);
         if (lanLock != null && lanLock.isHeld()) lanLock.release();
+        if (netWatch != null) {
+            try {
+                ((android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(netWatch);
+            } catch (RuntimeException ignored) {
+            }
+        }
         if (modUi != null) modUi.dispose();
         if (capture != null) {
             try {

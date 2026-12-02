@@ -989,6 +989,14 @@ final class SettingsMenu {
         }
         String next = tr(" Takes effect on the next start.", "下次启动生效。");
         note(tr("For testing drivers and sending logs. If the game looks right, leave all of this as it is.", "用于测试驱动和收集日志。画面正常时可保留默认设置。"));
+        flag(tr("Network probe", "网络探测"),
+                tr("For multiplayer disconnects: every 5 seconds the log gets, for each player, the game's packets each way "
+                        + "(by UDP or TCP), the round trip, the longest silence and the slowest send, plus the phone's Wi-Fi or "
+                        + "mobile data changes and when the game itself drops a player. Turn it on, play, and Send report "
+                        + "after a disconnect. Network changes: from the next start.",
+                        "用于排查联机掉线：每 5 秒记录每位玩家的游戏数据包收发（UDP 或 TCP）、往返延迟、最长无响应时间和最慢发送，"
+                        + "以及手机 Wi-Fi/移动数据的变化和游戏主动断开玩家的时刻。开启后游玩，掉线后发送报告。网络变化记录下次启动生效。"),
+                "net_probe", false);
         flag(tr("Texture format lists", "纹理格式列表"),
                 tr("Tells the GPU driver which formats each texture is read as, so it can keep textures compressed in memory "
                         + "(UBWC on Adreno, AFBC on Mali): maybe less GPU time. On by default; off is the old way, to compare the GPU time. "
@@ -2503,7 +2511,7 @@ final class SettingsMenu {
         "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
-        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
+        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "net_probe", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
         "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
         "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",

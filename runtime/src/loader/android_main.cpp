@@ -1078,6 +1078,15 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     printf("[gpu] boost %s\n", on ? "on (top GPU clock)" : "off");
 }
 
+// Debug → Network probe: the phone's network changes, from GameActivity's callback, into the log
+extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeNetEvent(JNIEnv* env, jclass, jstring text) {
+    if (!text) return;
+    const char* chars = env->GetStringUTFChars(text, nullptr);
+    if (!chars) return;
+    printf("[net] %s\n", chars);
+    env->ReleaseStringUTFChars(text, chars);
+}
+
 void android_main(android_app* app) {
     g_activity = app->activity;
     if (FILE* f = fopen((std::string(app->activity->internalDataPath) + "/carpeta.txt").c_str(), "r")) {
