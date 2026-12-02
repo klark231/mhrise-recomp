@@ -7,9 +7,10 @@
 // Palamute component. Once a second they're found and their trees walked again; every frame, "No effects" switches off
 // the via.effect.EffectPlayer components found there, and "Simple" also stops each GameObject in them from drawing
 // (DrawSelf) and puts a marker in the player's colour where each one stands, drawn on the MOD UI's overlay (always
-// there in the Lua builds, menu open or not): for a hunter a head and shoulders with the player's name (as Frontier's
-// simple display marks them, a figure over a point down to the feet), for a Palico a cat's head with pointed ears, for a Palamute a dog's with hanging
-// ears. Whatever was switched off is switched back on when the option goes back to Full or it leaves.
+// there in the Lua builds, menu open or not): for a hunter a head and shoulders over a point down to the feet with the
+// player's name in yellow above it (as the game writes it), for a Palico a cat's head with pointed ears, for a
+// Palamute a dog's with hanging ears (no names, as in the game). Whatever was switched off is switched back on when
+// the option goes back to Full or it leaves.
 
 #include "loader/other_hunters.h"
 
@@ -118,25 +119,30 @@ local function others()
     return list
 end
 
--- The players' names by slot (LobbyManager: _questHunterInfo in a quest, _hunterInfo in the hub)
-local function read_names()
-    local lm = sdk.get_managed_singleton("snow.LobbyManager")
-    if not lm then return end
+-- A LobbyManager list of names by slot: the first of the fields that has any ({field, name field, slot field})
+local function names_from(lm, sources)
     local found = {}
-    for _, list_name in ipairs({"_questHunterInfo", "_hunterInfo"}) do
-        local list = field(lm, list_name)
+    for _, src in ipairs(sources) do
+        local list = field(lm, src[1])
         local count = list and call(list, "get_Count") or 0
         for i = 0, count - 1 do
             local info = call(list, "get_Item", i)
-            local name = info and field(info, "_name")
-            local index = info and field(info, "_memberIndex")
+            local name = info and field(info, src[2])
+            local index = info and field(info, src[3])
             if type(name) == "string" and name ~= "" and type(index) == "number" and not found[index] then
                 found[index] = name
             end
         end
         if next(found) then break end
     end
-    names = found
+    return found
+end
+
+-- The players' names by slot (_questHunterInfo in a quest, _hunterInfo in the hub)
+local function read_names()
+    local lm = sdk.get_managed_singleton("snow.LobbyManager")
+    if not lm then return end
+    names = names_from(lm, {{"_questHunterInfo", "_name", "_memberIndex"}, {"_hunterInfo", "_name", "_memberIndex"}})
 end
 
 local function switch_off(e, obj, kind)
@@ -234,7 +240,9 @@ end
 
 local function circle(x, y, r, colour) pcall(draw.filled_circle, x, y, r, colour, 24) end
 local function tri(ax, ay, bx, by, cx, cy, colour) pcall(draw.filled_quad, ax, ay, bx, by, cx, cy, cx, cy, colour) end
-local function quad(ax, ay, bx, by, cx, cy, dx, dy, colour) pcall(draw.filled_quad, ax, ay, bx, by, cx, cy, dx, dy, colour) end
+local function quad(ax, ay, bx, by, cx, cy, dx, dy, colour)
+    pcall(draw.filled_quad, ax, ay, bx, by, cx, cy, dx, dy, colour)
+end
 
 -- A hunter: a round head over a pair of shoulders, like the buddies' heads
 local function hunter(x, y, r, colour)
@@ -242,7 +250,8 @@ local function hunter(x, y, r, colour)
     quad(x - 0.62 * r - o, y + 0.95 * r - o, x + 0.62 * r + o, y + 0.95 * r - o, x + 1.3 * r + o, y + 2.25 * r + o,
          x - 1.3 * r - o, y + 2.25 * r + o, OUTLINE)
     circle(x, y, r + o, OUTLINE)
-    quad(x - 0.62 * r, y + 0.95 * r, x + 0.62 * r, y + 0.95 * r, x + 1.3 * r, y + 2.25 * r, x - 1.3 * r, y + 2.25 * r, colour)
+    quad(x - 0.62 * r, y + 0.95 * r, x + 0.62 * r, y + 0.95 * r, x + 1.3 * r, y + 2.25 * r, x - 1.3 * r, y + 2.25 * r,
+         colour)
     circle(x, y, r, colour)
     circle(x - 0.38 * r, y - 0.05 * r, r * 0.14, OUTLINE)
     circle(x + 0.38 * r, y - 0.05 * r, r * 0.14, OUTLINE)
@@ -280,12 +289,12 @@ local function dog(x, y, r, colour)
     circle(x, y + 0.32 * r, r * 0.16, OUTLINE)
 end
 
--- The text centred over x, its bottom at y, with a shadow
+-- The text centred over x, its bottom at y, in the yellow the game writes other hunters' names in, with a shadow
 local function label(text, x, y)
     local ok, v = pcall(imgui.calc_text_size, text)
     local w, h = ok and v and v.x or #text * 8, ok and v and v.y or 16
     pcall(draw.text, text, x - w / 2 + 1, y - h + 1, 0xC0000000)
-    pcall(draw.text, text, x - w / 2, y - h, 0xFFFFFFFF)
+    pcall(draw.text, text, x - w / 2, y - h, 0xFF5CD8F0)
 end
 
 re.on_frame(function()
