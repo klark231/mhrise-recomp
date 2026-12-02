@@ -12,15 +12,15 @@ import android.view.View;
 import java.util.ArrayList;
 import java.util.List;
 
-// The HUD layout's editor (Settings → Display → HUD layout → Drag to edit): a dashed frame over each piece of the
-// game's interface on the screen now (the HUD, a menu's window), dragged with one finger and sized with two (or the −
-// and + at the top). The selected one has handles: a corner sizes it keeping its shape, a side changes only its width
-// (left, right) or its height (top, bottom), to undo a stretch by hand. Pieces come and go with what the game shows,
-// so the village, a hunt and each menu keep a layout of their own. The game follows within a second, as the renderer
-// reads mhr.ini; the frames follow the finger at once.
+// The HUD layout's editor (Settings → Display → HUD layout → Drag to edit): a dashed frame over each part of the
+// game's interface on the screen now (HP, the minimap, the item bar, a menu's window...), dragged with one finger and
+// sized with two (or the − and + at the top). The selected one has handles: a corner sizes it keeping its shape, a
+// side changes only its width (left, right) or its height (top, bottom). A part is one of the game's own panels, so it
+// has one place wherever it shows. The game follows within half a second, as it reads mhr.ini; the frames follow the
+// finger at once.
 //
-// The canvas is the game's 1920x1080 interface, laid over the game's picture on the screen: 16:9 in the middle by
-// default, or the shape Settings → Display → Aspect ratio gives it.
+// The canvas is the game's interface (1920x1080, wider when the game's window is), laid over the game's picture on the
+// screen: 16:9 in the middle by default, or the shape Settings → Display → Aspect ratio gives it.
 final class HudEditor extends View {
     interface Host {
         void hudEditorClosed();
@@ -39,8 +39,9 @@ final class HudEditor extends View {
     private final RectF picture = new RectF(), box = new RectF();
     private final RectF[] buttons = new RectF[5];
     private final float density;
-    private List<HudLayout.Piece> pieces = new ArrayList<>();
-    private HudLayout.Piece selected, discovered;  // (discovered: the same piece as the renderer reported it)
+    private final boolean chinese;
+    private List<HudLayout.Part> parts = new ArrayList<>();
+    private HudLayout.Part selected;
     private float lastX, lastY, startSpan, startDist;
     private int startWidth, startHeight;
     // The handle being dragged: a corner (both sizes), a side (one of them), or none
@@ -61,6 +62,7 @@ final class HudEditor extends View {
         this.host = host;
         this.ini = ini;
         this.layout = new HudLayout(ini, folder);
+        this.chinese = chinese;
         layout.setEnabled(true);  // (editing it means wanting it)
         layout.setEditing(true);
         toolbar = chinese ? new String[] {"−", "+", "重置", "全部重置", "完成"} : new String[] {"−", "+", "Reset", "Reset all", "Done"};
@@ -80,14 +82,20 @@ final class HudEditor extends View {
     }
 
     private void reload() {
-        List<HudLayout.Piece> now = layout.onScreen();
+        List<HudLayout.Part> now = layout.onScreen();
         if (selected != null) {
-            HudLayout.Piece again = null;
-            for (HudLayout.Piece p : now) if (p == selected || p.shares(selected)) again = p;
-            if (again != null && again.slot < 0 && selected.slot >= 0) again = selected;
+            HudLayout.Part again = null;
+            for (HudLayout.Part p : now)
+                if (p.id.equals(selected.id)) {  // (the game's place from the new list, the placement as the finger left it)
+                    p.dx = selected.dx;
+                    p.dy = selected.dy;
+                    p.width = selected.width;
+                    p.height = selected.height;
+                    again = p;
+                }
             selected = again;
         }
-        pieces = now;
+        parts = now;
         invalidate();
     }
 
@@ -113,28 +121,11 @@ final class HudEditor extends View {
     }
 
     private float sy() {
-        return picture.height() / 1080f;
+        return picture.height() / layout.canvasHeight;
     }
 
-    // A shape other than 16:9: the renderer narrows (or widens) the interface by this (hud_parts.h squeeze), as the
-    // picture is stretched by it
-    private float squeeze() {
-        if (layout.squeeze > 0) return layout.squeeze;  // (what the renderer says it does: none when the game fits it)
-        if (layout.canvasWidth > 1930) return 1f;  // (the game lays the interface out at the picture's shape itself)
-        float s = picture.width() / picture.height() / (16f / 9f);
-        return Math.abs(s - 1f) > 0.01f ? s : 1f;
-    }
-
-    private void frameOf(HudLayout.Piece p, RectF out) {
+    private void frameOf(HudLayout.Part p, RectF out) {
         float[] b = p.placed();
-        float s = squeeze();
-        if (s != 1f) {  // (about the middle, as the renderer does: a backdrop keeps the stretch)
-            boolean backdrop = p.x1 - p.x0 >= 1600;
-            if (!backdrop) {  // (b is in the 1920 canvas here: wider canvases aren't narrowed)
-                b[0] = 960 + (b[0] - 960) / s;
-                b[2] = 960 + (b[2] - 960) / s;
-            }
-        }
         out.set(picture.left + b[0] * sx(), picture.top + b[1] * sy(), picture.left + b[2] * sx(), picture.top + b[3] * sy());
     }
 
@@ -142,7 +133,7 @@ final class HudEditor extends View {
     protected void onDraw(Canvas c) {
         measurePicture();
         frame.setPathEffect(new DashPathEffect(new float[] {6 * density, 4 * density}, 0));
-        for (HudLayout.Piece p : pieces) {
+        for (HudLayout.Part p : parts) {
             frameOf(p, box);
             boolean on = p == selected;
             if (on) {
@@ -152,6 +143,11 @@ final class HudEditor extends View {
             frame.setColor(on ? SettingsMenu.GOLD : SettingsMenu.EDGE);
             c.drawRect(box, frame);
             if (on) drawHandles(c, box);
+            text.setTextAlign(Paint.Align.LEFT);
+            text.setAlpha(on ? 255 : 170);
+            c.drawText(p.label(chinese), box.left + 4 * density, box.top + text.getTextSize() + 2 * density, text);
+            text.setAlpha(255);
+            text.setTextAlign(Paint.Align.CENTER);
         }
         frame.setPathEffect(null);
         drawToolbar(c);
@@ -202,8 +198,8 @@ final class HudEditor extends View {
             x += widths[i] * density + gap;
         }
         if (selected != null)
-            c.drawText(selected.dx + ", " + selected.dy + "   " + selected.width + " % × " + selected.height + " %", getWidth() / 2f,
-                    y + h + 22 * density, text);
+            c.drawText(selected.label(chinese) + "   " + selected.dx + ", " + selected.dy + "   " + selected.width + " % × "
+                    + selected.height + " %", getWidth() / 2f, y + h + 22 * density, text);
     }
 
     @Override
@@ -245,7 +241,7 @@ final class HudEditor extends View {
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 if (selected == null) return true;
-                HudLayout.Piece p = selected;
+                HudLayout.Part p = selected;
                 if (pinching && e.getPointerCount() >= 2 && startSpan > 0) {
                     p.resize(span(e) / startSpan, startWidth, startHeight);
                 } else if (handle != NO_HANDLE) {
@@ -258,7 +254,7 @@ final class HudEditor extends View {
                     else
                         p.resize((float) Math.hypot(x - box.centerX(), y - box.centerY()) / startDist, startWidth, startHeight);
                 } else if (!pinching) {
-                    p.dx = clamp(p.dx + Math.round((e.getX() - lastX) * squeeze() / sx()), -3840, 3840);
+                    p.dx = clamp(p.dx + Math.round((e.getX() - lastX) / sx()), -3840, 3840);
                     p.dy = clamp(p.dy + Math.round((e.getY() - lastY) / sy()), -1080, 1080);
                     lastX = e.getX();
                     lastY = e.getY();
@@ -278,9 +274,8 @@ final class HudEditor extends View {
         }
     }
 
-    private void select(HudLayout.Piece p) {
+    private void select(HudLayout.Part p) {
         selected = p;
-        discovered = p;
     }
 
     private void press(int button) {
@@ -302,11 +297,11 @@ final class HudEditor extends View {
         invalidate();
     }
 
-    // The smallest frame under the finger (a piece over a larger one is the one meant)
-    private HudLayout.Piece pieceAt(float x, float y) {
-        HudLayout.Piece best = null;
+    // The smallest frame under the finger (a part over a larger one is the one meant)
+    private HudLayout.Part pieceAt(float x, float y) {
+        HudLayout.Part best = null;
         float bestArea = Float.MAX_VALUE;
-        for (HudLayout.Piece p : pieces) {
+        for (HudLayout.Part p : parts) {
             frameOf(p, box);
             float area = box.width() * box.height();
             if (box.contains(x, y) && area < bestArea) {
@@ -318,7 +313,7 @@ final class HudEditor extends View {
     }
 
     private void save() {
-        layout.save(selected, discovered);
+        layout.save(selected);
         savedAt = SystemClock.uptimeMillis();
     }
 

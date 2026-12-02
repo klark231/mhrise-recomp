@@ -211,16 +211,16 @@ final class SettingsMenu {
     private void buildDisplay() {
         if (hudLayout == null) hudLayout = new HudLayout(ini, folder);
         header(tr("HUD layout", "HUD 布局"));
-        toggle(tr("Move HUD and windows", "自定义 HUD 与窗口位置"), tr("Lets you move and resize pieces of the game's interface: health, the item bar, the "
-                + "minimap, a menu's window. Each screen keeps its own layout: a hunt, the village, each menu.",
-                "允许移动并缩放游戏界面的各部分：体力、道具栏、小地图、菜单窗口等。狩猎、村庄与各菜单各自保存布局。"),
+        toggle(tr("Move HUD and windows", "自定义 HUD 与窗口位置"), tr("Lets you move and resize parts of the game's interface on their own: HP, the party list, "
+                + "the item bar, the minimap, the chat, the menu's window and more. Each part keeps its place wherever it shows.",
+                "允许单独移动并缩放游戏界面的各部分：体力、队伍、道具栏、小地图、聊天、菜单窗口等。每个部分在任何画面都保持同一位置。"),
                 () -> hudLayout.enabled() ? 1 : 0, v -> hudLayout.setEnabled(v == 1));
-        action(tr("Drag to edit", "拖动编辑"), tr("A dashed frame over each piece on the screen: drag it with one finger, size it with two or with − and +. "
-                + "Open it on the screen you want to change.", "屏幕上每个部分显示一个虚线框：单指拖动，双指或 − / + 缩放。请在要修改的画面中打开。"), () -> {
+        action(tr("Drag to edit", "拖动编辑"), tr("A named frame over each part on the screen: drag it with one finger, size it with two or with − and +. "
+                + "Open it where the part shows (a menu's window: with that menu open).", "屏幕上每个部分显示一个带名称的框：单指拖动，双指或 − / + 缩放。请在该部分显示时打开（菜单窗口需先打开对应菜单）。"), () -> {
             dialog.dismiss();
             activity.editHud();
         });
-        action(tr("Reset the layout", "重置布局"), tr("Every piece back to where the game puts it, on every screen.", "所有画面的所有部分恢复为游戏默认位置。"), () -> {
+        action(tr("Reset the layout", "重置布局"), tr("Every part back to where the game puts it.", "所有部分恢复为游戏默认位置。"), () -> {
             hudLayout.resetAll();
             build();
         });
@@ -424,6 +424,16 @@ final class SettingsMenu {
                         + "big fights. Applies at once.", "粒子、烟雾等半透明特效的绘制分辨率。游戏默认已降低，继续调低会使特效变模糊，同时减轻大型战斗的 GPU 负载。立即生效。"),
                 new String[] {tr("Game's", "游戏默认"), tr("One step lower", "降低一级"), tr("Two steps lower", "降低两级")},
                 new String[] {null, "effects_lower", "effects_lowest"});
+        exclusive(tr("Other hunters (experimental)", "其他猎人（实验性）"),
+                tr("In multiplayer, what's drawn of the other players. No effects: their hunters without their attack "
+                        + "and skill effects. Simple: like Frontier's simple team display, each one a cone in their player "
+                        + "colour (needs the MOD UI overlay, as in the Lua builds), their names and map icons staying. "
+                        + "Only the picture changes: they play and hit as before. Applies at once.",
+                        "多人游戏中其他玩家的显示方式。无特效：显示猎人，但不显示其攻击和技能特效。"
+                        + "简易：类似 Frontier 的简易队伍显示，每名玩家显示为其玩家颜色的圆锥（需要 MOD UI 叠加层），名字和地图图标保留。"
+                        + "仅影响画面，其他玩家的行动与攻击照常。立即生效。"),
+                new String[] {tr("Full", "完整"), tr("No effects", "无特效"), tr("Simple", "简易")},
+                new String[] {null, "other_hunters_no_effects", "other_hunters_hidden"});
         flag(tr("Ambient occlusion (experimental)", "环境光遮蔽（实验性）"),
                 tr("The soft darkening where things meet (the game's geometry AO). Off: flatter look, less GPU work. "
                         + "Applies at once.", "在物体接触处添加柔和的暗部。关闭后画面更平，GPU 负载更低。立即生效。"),

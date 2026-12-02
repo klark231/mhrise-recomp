@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <android/log.h>
 #include <cctype>
+#include <cstring>
 #include <lua.hpp>
 #include <string>
 
@@ -39,9 +40,15 @@ int missing_call(lua_State *L) {
     mod_lua::log_message(ANDROID_LOG_WARN,
                          (name + " isn't in this port yet (" + where + "): it does nothing here").c_str());
   }
-  // A constant or an enum table (ImGuiKey…) stays nil; a call gets a function that returns nothing
+  // A constant or an enum table (ImGuiKey…) stays nil; a call gets a function that returns nothing. So does the
+  // name of one of these tables: scripts take "api.sdk or api" for a table passed in that may hold them (Action
+  // Cinematic Camera's i18n.lua), and with a function there they called into it.
   if (std::isupper(static_cast<unsigned char>(key[0])))
     return 0;
+  for (const char *table : {"sdk", "re", "imgui", "draw", "log", "fs", "json", "reframework", "thread", "vrmod",
+                            "imnodes", "imguizmo", "object_explorer"})
+    if (strcmp(key, table) == 0)
+      return 0;
   lua_pushcfunction(L, does_nothing);
   return 1;
 }

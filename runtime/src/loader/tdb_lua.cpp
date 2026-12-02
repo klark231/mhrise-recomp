@@ -13,6 +13,8 @@
 #include "loader/nso.h"
 #include "loader/quest_loader.h"
 #include "loader/map_fix.h"
+#include "loader/hud_layout.h"
+#include "loader/other_hunters.h"
 #include "loader/tdb71.h"
 #include "loader/tls.h"
 #include <algorithm>
@@ -573,6 +575,8 @@ bool initialize_resident(const Module &main, const fs::path &directory,
   if (run && resident_frame) {
     add_quests(L, directory.parent_path());
     mod_lua::fix_wide_map(L);
+    mod_lua::add_hud_layout(L);
+    mod_lua::add_other_hunters(L);
   }
   return !run || load_scripts(L, directory);
 }
@@ -653,6 +657,8 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
       mod_lua::install_app_entries(p.main, *resident_metadata);
       add_quests(resident_vm.get(), p.script.parent_path());
       mod_lua::fix_wide_map(resident_vm.get());
+      mod_lua::add_hud_layout(resident_vm.get());
+      mod_lua::add_other_hunters(resident_vm.get());
       load_scripts(resident_vm.get(), p.script.parent_path() / "autorun");
       auto live = p.script.parent_path() / "live";
       if (fs::exists(live))

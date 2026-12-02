@@ -41,6 +41,7 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include "nnsdk/ldn_net.h"
 #include "nnsdk/nvn/astc.h"
 #include "nnsdk/nvn/bcn.h"
 #include "nnsdk/nvn/commands.h"
@@ -1292,6 +1293,7 @@ private:
     // next load uses. Where the pipeline doesn't build, or with <data>/cpu_astc (live), it's the background encoder as
     // before. One partition only, so a few dB under astcenc on blocks with two colour regions (BC7's); the first load only.
     bool astc_on_gpu();
+    bool astc_self_test();
     bool astc_gpu_encode(const LevelLayout& lv, bcn::Kind kind, const uint8_t* blocks, const Staging::Alloc& out);
     VkDescriptorSetLayout astc_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout astc_layout_ = VK_NULL_HANDLE;
@@ -2507,6 +2509,13 @@ private:
     // real compile means the driver's cache didn't have it; after three of those, this session goes back to the threads.
     static constexpr uint64_t kKnownBudgetUs = 8000, kKnownSlowUs = 20000;
     uint64_t known_frame_ = UINT64_MAX, known_us_ = 0;  // (executor thread only)
+    // A pass the game didn't draw the frame before (right after a load every pass is one) makes its new pipelines here,
+    // so nothing goes missing from a picture drawn only once. On a Mali-G57 that was 47 of them, 18 s in one frame, the
+    // day a client loaded into a host's quest: the game sent nothing for 22 s and the host's game dropped it. While in a
+    // network only kOneShotBudgetUs a frame is spent that way; past it they go to the threads like the rest (a frame or
+    // a few with something missing instead of a disconnect).
+    static constexpr uint64_t kOneShotBudgetUs = 200000;
+    uint64_t oneshot_frame_ = UINT64_MAX, oneshot_us_ = 0;  // (executor thread only)
     int known_slow_ = 0;
     bool known_off_ = false;
     bool pipeline_known(uint64_t h) {
@@ -4596,6 +4605,10 @@ bool Executor::astc_on_gpu() {
                 astc_pipeline_ = VK_NULL_HANDLE;
         }
         if (module) vkDestroyShaderModule(c->device, module, nullptr);
+        if (astc_pipeline_ && !astc_self_test()) {
+            vkDestroyPipeline(c->device, astc_pipeline_, nullptr);
+            astc_pipeline_ = VK_NULL_HANDLE;
+        }
         NVN_LOG("ASTC: big levels %s\n", astc_pipeline_ ? "encoded on the GPU at load (the CPU encoder fills the cache)"
                                                          : "encoded on the CPU (the GPU encoder didn't build)");
     }
@@ -4603,6 +4616,139 @@ bool Executor::astc_on_gpu() {
 #else
     return false;  // (spirv.h from before astc_encode.comp: tools/shaders.sh adds it)
 #endif
+}
+
+// Before the GPU encoder is trusted with the game's textures: a 32x32 test picture (smooth gradients, hard edges, a few
+// flat blocks, some alpha) encoded on the GPU in a submit of its own, then decoded on the CPU and compared with the
+// original. A driver that miscompiles the shader would otherwise leave garbled textures on the screen with nothing
+// to fall back to; failing here, that phone encodes on the CPU (the background encoder, as before the GPU path).
+// The idea of testing the encoder on the phone first is from the Mesa wrapper's BCn path (GameNative's mesa, MIT).
+bool Executor::astc_self_test() {
+    VkContext* c = vk();
+    constexpr uint32_t kSize = 32, kBlocks = (kSize / 4) * (kSize / 4);
+    constexpr VkDeviceSize kTexels = kSize * kSize * 4, kOut = kBlocks * 16;
+    const VkDeviceSize align = std::max<VkDeviceSize>(c->props.limits.minStorageBufferOffsetAlignment, 256);
+    const VkDeviceSize out_at = (kTexels + align - 1) / align * align;
+    std::vector<uint8_t> picture(kTexels);
+    for (uint32_t y = 0; y < kSize; y++)
+        for (uint32_t x = 0; x < kSize; x++) {
+            uint8_t* p = &picture[(y * kSize + x) * 4];
+            const uint32_t block = (y / 4) * (kSize / 4) + x / 4;
+            if (block % 7 == 3) {  // flat
+                p[0] = 200, p[1] = 64, p[2] = 32, p[3] = 255;
+            } else if (y < kSize / 2) {  // gradients (each block's colours on one line, as one partition holds them)
+                const uint32_t t = x + y;
+                p[0] = static_cast<uint8_t>(t * 4), p[1] = static_cast<uint8_t>(255 - t * 4), p[2] = static_cast<uint8_t>(64 + t * 2);
+                p[3] = 255;
+            } else {  // an edge across each block, and alpha
+                const bool side = (x % 4) + (y % 4) >= 4;
+                p[0] = side ? 240 : 16, p[1] = side ? 220 : 40, p[2] = side ? 30 : 200;
+                p[3] = static_cast<uint8_t>(side ? 255 : 128);
+            }
+        }
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    const char* why = nullptr;
+    double mean = 0;
+    int worst = 0;
+    do {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = out_at + kOut;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (vkCreateBuffer(c->device, &bi, nullptr, &buffer) != VK_SUCCESS) { why = "no buffer"; break; }
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(c->device, buffer, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* mapped = nullptr;
+        if (vkAllocateMemory(c->device, &ai, nullptr, &memory) != VK_SUCCESS ||
+            vkBindBufferMemory(c->device, buffer, memory, 0) != VK_SUCCESS ||
+            vkMapMemory(c->device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) { why = "no memory"; break; }
+        auto* bytes = static_cast<uint8_t*>(mapped);
+        memcpy(bytes, picture.data(), kTexels);
+        memset(bytes + out_at, 0, kOut);
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 1;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &size;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkDescriptorSetAllocateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        si.descriptorSetCount = 1;
+        si.pSetLayouts = &astc_set_layout_;
+        if (vkCreateDescriptorPool(c->device, &pi, nullptr, &pool) != VK_SUCCESS ||
+            (si.descriptorPool = pool, vkAllocateDescriptorSets(c->device, &si, &set) != VK_SUCCESS)) { why = "no descriptor set"; break; }
+        const VkDescriptorBufferInfo in{buffer, 0, kTexels}, to{buffer, out_at, kOut};
+        VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        for (int k = 0; k < 2; k++) {
+            wr[k].dstSet = set;
+            wr[k].dstBinding = static_cast<uint32_t>(k);
+            wr[k].descriptorCount = 1;
+            wr[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wr[k].pBufferInfo = k ? &to : &in;
+        }
+        vkUpdateDescriptorSets(c->device, 2, wr, 0, nullptr);
+        VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ci.commandPool = pool_;
+        ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ci.commandBufferCount = 1;
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkAllocateCommandBuffers(c->device, &ci, &cb) != VK_SUCCESS || vkCreateFence(c->device, &fi, nullptr, &fence) != VK_SUCCESS) {
+            why = "no command buffer";
+            break;
+        }
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &begin);
+        const uint32_t params[3] = {kSize / 4, kSize / 4, 1};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipeline_);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, astc_layout_, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cb, astc_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
+        vkCmdDispatch(cb, (kBlocks + 63) / 64, 1, 1);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        sub.commandBufferCount = 1;
+        sub.pCommandBuffers = &cb;
+        VkResult r;
+        {
+            std::lock_guard qlock(vk_queue_mutex());
+            r = vkQueueSubmit(c->queue, 1, &sub, fence);
+        }
+        if (r != VK_SUCCESS || vkWaitForFences(c->device, 1, &fence, VK_TRUE, 2'000'000'000ull) != VK_SUCCESS) {
+            why = "the submit didn't finish";
+            break;
+        }
+        std::vector<uint8_t> back(kTexels);
+        if (!astc::decode(bytes + out_at, kSize, kSize, back.data())) { why = "the CPU decoder failed"; break; }
+        uint64_t sum = 0;
+        for (size_t k = 0; k < kTexels; k++) {
+            const int d = std::abs(int(back[k]) - int(picture[k]));
+            sum += d;
+            worst = std::max(worst, d);
+        }
+        mean = double(sum) / double(kTexels);
+        // (one partition: a block with an edge comes out softer, but nothing near a wrong colour or a missing block)
+        if (mean > 6.0 || worst > 96) why = "the blocks it wrote are wrong";
+    } while (false);
+    if (fence) vkDestroyFence(c->device, fence, nullptr);
+    if (cb) vkFreeCommandBuffers(c->device, pool_, 1, &cb);
+    if (pool) vkDestroyDescriptorPool(c->device, pool, nullptr);
+    if (buffer) vkDestroyBuffer(c->device, buffer, nullptr);
+    if (memory) vkFreeMemory(c->device, memory, nullptr);
+    if (why)
+        NVN_LOG("ASTC: the GPU encoder's self-test failed (%s; mean error %.2f, worst %d): big levels go to the CPU\n", why,
+                mean, worst);
+    else
+        NVN_LOG("ASTC: the GPU encoder's self-test passed (mean error %.2f, worst %d)\n", mean, worst);
+    return why == nullptr;
 }
 
 // The level's texels (whole blocks) decoded into staging, and a dispatch that writes its ASTC blocks to `out`. false:
@@ -7505,6 +7651,19 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     // En segundo plano (async_loop): la de un hilo si ya está; mientras se crea, el draw no se dibuja.
     const bool async_on = async_pipelines_ && !per_stage_keys_ && !key.skip_gs;
     bool async = async_on && rp_recurring_;
+    if (async_on && !rp_recurring_) {
+        if (oneshot_frame_ != frame_) {
+            oneshot_frame_ = frame_;
+            oneshot_us_ = 0;
+        }
+        if (oneshot_us_ >= kOneShotBudgetUs && nnsdk::ldn_net::active()) {
+            static int logged = 0;
+            if (logged++ < 8)
+                NVN_LOG("pipelines: %llu ms on a first-time pass this frame while in a network, the rest to the threads\n",
+                        static_cast<unsigned long long>(oneshot_us_ / 1000));
+            async = true;
+        }
+    }
     bool retry = false;  // el hilo no tenía su SPIR-V, o la pide un pase de una vez: aquí, como siempre
     if (async_on) {
         std::lock_guard lock(async_mutex_);
@@ -7663,6 +7822,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     const uint64_t created_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created_at).count();
     prof_pipeline_us_ += created_us;
+    if (!rp_recurring_ && oneshot_frame_ == frame_) oneshot_us_ += created_us;
     if (known) {
         known_us_ += created_us;
         g_drop_stats.pipelines_known.fetch_add(1, std::memory_order_relaxed);
