@@ -157,6 +157,11 @@ mixed each time. It's now one continuous queue (`audio_cola.h`).
   answers to the others: a host away 41 s lost all three players, one paused 11 s lost the session. In a local play
   network the game now runs on in the background, unseen and unheard (`ActivityState::keep_running`, set by `ldn`),
   and tells the game it still has the focus. The log also says why a player left or the host was lost.
+- **A client dropped while loading into the host's quest** (Mali-G57). Right after a load every render pass is a
+  first-time one, and those build their new pipelines in NvnSubmit so nothing drawn only once goes missing: 47 at
+  ~390 ms each, a 22 s frame. The game sends nothing while its frame is stuck, and the host's game gave up on the
+  client. In a network those builds now stop at 200 ms a frame and the rest go to the background threads
+  (`kOneShotBudgetUs`).
 - **Touch layout sometimes not saved.** It now saves when editing finishes and again with `commit()` when the app
   pauses.
 - **Game files and data:** the game folder holds only `exefs`, `romfs` and the DLC. Saves, logs, the cache and

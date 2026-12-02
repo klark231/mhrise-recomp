@@ -425,12 +425,12 @@ final class SettingsMenu {
                 new String[] {tr("Game's", "游戏默认"), tr("One step lower", "降低一级"), tr("Two steps lower", "降低两级")},
                 new String[] {null, "effects_lower", "effects_lowest"});
         exclusive(tr("Other hunters (experimental)", "其他猎人（实验性）"),
-                tr("In multiplayer, what's drawn of the other players. No effects: their hunters without their attack "
-                        + "and skill effects. Simple: like Frontier's simple team display, each one a cone in their player "
-                        + "colour (needs the MOD UI overlay, as in the Lua builds), their names and map icons staying. "
-                        + "Only the picture changes: they play and hit as before. Applies at once.",
-                        "多人游戏中其他玩家的显示方式。无特效：显示猎人，但不显示其攻击和技能特效。"
-                        + "简易：类似 Frontier 的简易队伍显示，每名玩家显示为其玩家颜色的圆锥（需要 MOD UI 叠加层），名字和地图图标保留。"
+                tr("In multiplayer, what's drawn of the other players and their buddies. No effects: without their attack "
+                        + "and skill effects. Simple: like Frontier's simple team display, each hunter a cone in their "
+                        + "player colour with their name, each Palico a cat's head and each Palamute a dog's. Only the "
+                        + "picture changes: they play and hit as before. Applies at once.",
+                        "多人游戏中其他玩家及其随从的显示方式。无特效：不显示其攻击和技能特效。"
+                        + "简易：类似 Frontier 的简易队伍显示，猎人显示为玩家颜色的圆锥并带有名字，随从猫显示为猫头，随从犬显示为狗头。"
                         + "仅影响画面，其他玩家的行动与攻击照常。立即生效。"),
                 new String[] {tr("Full", "完整"), tr("No effects", "无特效"), tr("Simple", "简易")},
                 new String[] {null, "other_hunters_no_effects", "other_hunters_hidden"});

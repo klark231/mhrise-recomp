@@ -143,11 +143,6 @@ final class HudEditor extends View {
             frame.setColor(on ? SettingsMenu.GOLD : SettingsMenu.EDGE);
             c.drawRect(box, frame);
             if (on) drawHandles(c, box);
-            text.setTextAlign(Paint.Align.LEFT);
-            text.setAlpha(on ? 255 : 170);
-            c.drawText(p.label(chinese), box.left + 4 * density, box.top + text.getTextSize() + 2 * density, text);
-            text.setAlpha(255);
-            text.setTextAlign(Paint.Align.CENTER);
         }
         frame.setPathEffect(null);
         drawToolbar(c);

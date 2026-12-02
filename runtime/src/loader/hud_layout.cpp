@@ -157,19 +157,35 @@ local function apply(e, p)
     end
 end
 
--- What a panel shows: the boxes of its visible pictures (each placed by its control point: 0 left top ... 8 right
--- bottom), and the points of the rest, in the canvas
+-- What a panel shows: the boxes of its visible pictures and texts (each placed by its control point, via.gui.ControlPoint:
+-- left/centre/right in the low two bits, top/centre/bottom above them), in the canvas. The panels themselves are left
+-- out: they're only frames for what's in them, often far bigger (the HP gauge's ran to the screen's left edge), and so
+-- is what's see-through.
+local function type_name(obj)
+    local ok, v = pcall(function() return obj:get_type_definition():get_full_name() end)
+    return ok and v or nil
+end
+
+local function see_through(obj)
+    local cs = call(obj, "get_ColorScale")
+    if cs and cs.w ~= nil and cs.w <= 0.01 then return true end
+    local c = call(obj, "get_Color")
+    local ok, a = pcall(function() return c.a end)
+    return ok and type(a) == "number" and a == 0
+end
+
 local function bounds(obj, depth, box)
-    if depth > 6 or call(obj, "get_Visible") == false then return end
-    local gp = call(obj, "get_GlobalPosition")
-    if gp then
+    if depth > 8 or call(obj, "get_Visible") == false then return end
+    local kind = type_name(obj)
+    local gp = kind ~= "via.gui.Panel" and kind ~= "via.gui.View" and call(obj, "get_GlobalPosition")
+    if gp and not see_through(obj) then
         local size = call(obj, "get_Size")
         local w, h = size and size.w or 0, size and size.h or 0
         local gs = call(obj, "get_GlobalScale")
         local sx, sy = gs and gs.x or 1, gs and gs.y or 1
         local cp = tonumber(call(obj, "get_ControlPoint")) or 0
-        local x0 = gp.x - (cp % 3) * 0.5 * w * sx
-        local y0 = gp.y - math.floor(cp / 3) * 0.5 * h * sy
+        local x0 = gp.x - (cp % 4) * 0.5 * w * sx
+        local y0 = gp.y - math.floor(cp / 4) * 0.5 * h * sy
         local x1, y1 = x0 + w * sx, y0 + h * sy
         if w > 0 and h > 0 then
             box[1], box[2] = math.min(box[1], x0), math.min(box[2], y0)
