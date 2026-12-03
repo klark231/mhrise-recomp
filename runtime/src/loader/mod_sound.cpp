@@ -416,7 +416,10 @@ bool extract_zip(const fs::path &zip, const fs::path &dest, std::string *why) {
 
 int play(lua_State *L) {
   const std::string rel = clean(luaL_checkstring(L, 1));
-  const float volume = static_cast<float>(luaL_optnumber(L, 2, 1.0));
+  // A rule with no volume of its own (0 in its rules.json) is played with -1: "the mod's volume", which set_volume gave
+  // (g_master). Clamped to 0 here before, every sound of such a pack played silent (the Castorice voice pack: all 19).
+  float volume = static_cast<float>(luaL_optnumber(L, 2, 1.0));
+  if (volume < 0) volume = 1.0f;
   const bool overlap = lua_toboolean(L, 3);
   if (!safe_relative(rel)) {
     lua_pushboolean(L, 0);
