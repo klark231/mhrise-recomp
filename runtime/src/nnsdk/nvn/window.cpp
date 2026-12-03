@@ -21,6 +21,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/driver.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
 #include "nnsdk/nvn/nvn.h"
@@ -57,6 +58,9 @@ Presenter g_presenter;
 // kPresentSlots frames o a una imagen del swapchain no para a los hilos del juego ni a una reproducción.
 std::mutex g_present_mutex;
 
+// The swapchain's short side at most (see create_swapchain)
+constexpr uint32_t kMaxShortSide = 1080;
+
 bool create_swapchain(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
     if (!c) return false;
@@ -80,6 +84,22 @@ bool create_swapchain(nvn::Window& w) {
     // da el tamaño ya en horizontal (1920x1080) con una rotación de 90°. Pretransformar obligaría a
     // dibujar girado (el blit no puede), así que se pide sin transformar y la gira el compositor.
     w.extent = caps.currentExtent;
+    // The picture is at most 1080 lines on its short side: the game renders 720p, and past 1080 FSR, the filter, the
+    // letterbox clear and the copy to the swapchain only cost more (1440p is 1.8 times the pixels of 1080p for the same
+    // picture). Android gives the window a buffer of this size and scales it to the screen in the display hardware
+    // (SurfaceFlinger: the swapchain asks for scale-to-window), at no GPU cost. The window's shape is kept, so nothing
+    // stretches. <data>/full_res_swapchain: the screen's own size, as before.
+    if (const uint32_t short_side = std::min(w.extent.width, w.extent.height);
+        short_side > kMaxShortSide && w.extent.width != UINT32_MAX && !NVN_FLAG("full_res_swapchain")) {
+        const double k = static_cast<double>(kMaxShortSide) / short_side;
+        VkExtent2D e{static_cast<uint32_t>(std::lround(w.extent.width * k)) & ~1u,
+                     static_cast<uint32_t>(std::lround(w.extent.height * k)) & ~1u};
+        e.width = std::clamp(e.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+        e.height = std::clamp(e.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+        NVN_LOG("swapchain: %ux%u on a %ux%u screen (scaled by the display)\n", e.width, e.height, w.extent.width,
+                w.extent.height);
+        w.extent = e;
+    }
     VkSurfaceTransformFlagBitsKHR transform = caps.currentTransform;
     if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     NVN_LOG("swapchain %ux%u (transformación actual 0x%x, usada 0x%x)\n", w.extent.width, w.extent.height,
@@ -660,6 +680,7 @@ void follow_native_window(nvn::Window& w) {
             std::lock_guard queue_lock(nvn::vk_queue_mutex());
             vkQueueWaitIdle(c->queue);  // lo presentado en la vieja, terminado antes de soltarla
         }
+        nvn::fsr::forget_swapchain();  // (its views and framebuffers of these images)
         if (w.swapchain) vkDestroySwapchainKHR(c->device, w.swapchain, nullptr);
         if (w.surface) vkDestroySurfaceKHR(c->instance, w.surface, nullptr);
         w.swapchain = VK_NULL_HANDLE;

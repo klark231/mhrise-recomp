@@ -11778,17 +11778,18 @@ bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat form
     VkExtent2D out;
     VkOffset2D at;
     picture_rect(extent, &out, &at);
+    // The picture filter (filters.h), when one is chosen: FSR and the blit then take its copy.
+    VkImage src = t.image;
+    VkImageView src_view = view(t, TextureViewDesc{}, false);
+    filters::apply(cmd, src_view, t.vk_format, size, src, src_view);
+    // (FSR fills the whole swapchain image, the black around the picture included)
+    if (fsr_ok && x0 == 0 && y0 == 0 && fsr::record(cmd, src_view, size, viewport, dst, format, out, at, extent))
+        return true;
     if (out.width != extent.width || out.height != extent.height) {
         const VkClearColorValue black{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
     }
-    // The picture filter (filters.h), when one is chosen: FSR and the blit then take its copy.
-    VkImage src = t.image;
-    VkImageView src_view = view(t, TextureViewDesc{}, false);
-    filters::apply(cmd, src_view, t.vk_format, size, src, src_view);
-    if (fsr_ok && x0 == 0 && y0 == 0 && fsr::record(cmd, src_view, size, viewport, dst, format, out, at))
-        return true;
     VkImageBlit b{};
     b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     b.srcOffsets[0] = {x0, y0, 0};

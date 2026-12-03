@@ -58,6 +58,7 @@ local placements, editing = {}, false
 local found = {}    -- {part id, gui, view, panel, key} for each part's panel in the scene now
 local states = {}   -- by the panel's address: the game's position and scale, and what was written over them
 local frame = 0
+local bases = {}    -- each part's last box measured with the game's transforms up to date (see report)
 
 local function call(obj, method, ...)
     local args = {...}
@@ -142,6 +143,7 @@ local function apply(e, p)
     local tx, ty = st.bx + p[1], st.by + p[2]
     if differs(pos.x, tx) or differs(pos.y, ty) then
         pcall(function() e.panel:call("set_Position", Vector3f.new(tx, ty, pos.z)) end)
+        st.changed = frame
     end
     st.wx, st.wy = tx, ty
     if p[3] ~= 100 or p[4] ~= 100 or st.wsx then
@@ -151,6 +153,7 @@ local function apply(e, p)
             local kx, ky = st.bsx * p[3] / 100, st.bsy * p[4] / 100
             if differs(sc.x, kx) or differs(sc.y, ky) then
                 pcall(function() e.panel:call("set_Scale", Vector3f.new(kx, ky, sc.z)) end)
+                st.changed = frame
             end
             st.wsx, st.wsy = kx, ky
         end
@@ -211,11 +214,28 @@ local function report()
             bounds(e.panel, 0, box)
             local g = call(e.panel, "get_GlobalPosition")
             if box.pictures and g then
-                local p = placements[e.id] or {0, 0, 100, 100}
-                local kx, ky = p[3] / 100, p[4] / 100
-                local px, py = g.x - p[1], g.y - p[2]  -- (the pivot where the game has it)
+                -- The placement the panel has now, read off the panel itself (not the setting, which the panel follows
+                -- a few frames behind): its position and scale against the game's own
+                local st = states[e.key]
+                local pos, sc = call(e.panel, "get_Position"), call(e.panel, "get_Scale")
+                local adx = st and st.bx and pos and pos.x - st.bx or 0
+                local ady = st and st.by and pos and pos.y - st.by or 0
+                local kx = st and st.bsx and st.bsx ~= 0 and sc and sc.x / st.bsx or 1
+                local ky = st and st.bsy and st.bsy ~= 0 and sc and sc.y / st.bsy or 1
+                if kx < 0.05 then kx = 1 end
+                if ky < 0.05 then ky = 1 end
+                local px, py = g.x - adx, g.y - ady  -- (the pivot where the game has it)
                 local x0, y0 = px + (box[1] - g.x) / kx, py + (box[2] - g.y) / ky
                 local x1, y1 = px + (box[3] - g.x) / kx, py + (box[4] - g.y) / ky
+                -- The game updates its transforms after the frame's start: a position or scale written a frame or two
+                -- ago isn't in the boxes yet, so measuring now would divide the old size by the new scale
+                local fresh = not (st and st.changed and frame - st.changed <= 2)
+                if fresh then
+                    bases[e.key] = {x0, y0, x1, y1, px, py}
+                elseif bases[e.key] then
+                    local b = bases[e.key]
+                    x0, y0, x1, y1, px, py = b[1], b[2], b[3], b[4], b[5], b[6]
+                end
                 local s = seen[e.id]
                 if s then  -- (a part in more than one GUI: one frame round all of them)
                     s[1], s[2], s[3], s[4] = math.min(s[1], x0), math.min(s[2], y0), math.max(s[3], x1), math.max(s[4], y1)
@@ -244,8 +264,9 @@ re.on_pre_application_entry("BeginRendering", function()
     end
     if next(placements) == nil and next(states) == nil and not editing then return end
     if frame % 60 == 1 then pcall(discover) end
-    for _, e in ipairs(found) do pcall(apply, e, placements[e.id]) end
+    -- Report first: the boxes it reads are the game's from the last frame, and apply below changes what they'll be
     if editing and frame % 10 == 0 then pcall(report) end
+    for _, e in ipairs(found) do pcall(apply, e, placements[e.id]) end
 end)
 )lua";
 

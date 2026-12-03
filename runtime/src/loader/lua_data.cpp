@@ -152,6 +152,25 @@ fs::path game_path(lua_State *L, int index, bool read, bool make_folders) {
     }
   } else {
     path = root.parent_path() / name;
+    // REFramework keeps io inside reframework/data: "x/y.wav" there is reframework/data/x/y.wav (Action Sound FX copies its
+    // packs' sounds that way). A path that isn't in the game's folder is read from the mods' data folders, and written to
+    // the app's, unless its first folder is one the game's folder has.
+    std::error_code ec;
+    const auto first = fs::path(name).begin();
+    const bool in_game_folder = fs::exists(path, ec) || (first != fs::path(name).end() &&
+                                                        fs::is_directory(root.parent_path() / *first, ec) &&
+                                                        std::next(first) != fs::path(name).end());
+    if (!in_game_folder) {
+      fs::path data = root / "data" / name;
+      for (size_t i = 1; read && !fs::exists(data, ec) && i <= lua_rawlen(L, lua_upvalueindex(3)); ++i) {
+        lua_rawgeti(L, lua_upvalueindex(3), i);
+        if (auto candidate = fs::path(lua_tostring(L, -1)) / "data" / name; fs::exists(candidate, ec))
+          data = candidate;
+        lua_pop(L, 1);
+      }
+      if (!read || fs::exists(data, ec))
+        path = data;
+    }
   }
   if (make_folders) {
     std::error_code ec;

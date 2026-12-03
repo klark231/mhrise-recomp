@@ -35,6 +35,7 @@
 #include <thread>
 #include <vector>
 
+#include "nnsdk/nvn/filters.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/fsr.h"
@@ -566,18 +567,23 @@ bool FrameGen::record_blit(VkCommandBuffer blit, const Window& w, uint32_t image
     VkExtent2D rect;
     VkOffset2D at;
     picture_rect(w.extent, &rect, &at);
-    if (rect.width != w.extent.width || rect.height != w.extent.height) {
-        const VkClearColorValue black{};
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(blit, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-    }
-    if (!fsr::record(blit, out.view, out.extent, out.extent, w.images[image], w.format, rect, at)) {
+    // The picture filter, as on the real frames (filters.h)
+    VkImage src = out.image;
+    VkImageView src_view = out.view;
+    filters::apply_generated(blit, out.view, out.view_format ? out.view_format : out.format, out.extent, src, src_view);
+    // (FSR fills the whole swapchain image, the black around the picture included; the blit needs the clear)
+    if (!fsr::record(blit, src_view, out.extent, out.extent, w.images[image], w.format, rect, at, w.extent)) {
+        if (rect.width != w.extent.width || rect.height != w.extent.height) {
+            const VkClearColorValue black{};
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(blit, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        }
         VkImageBlit region{};
         region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.srcOffsets[1] = {static_cast<int32_t>(out.extent.width), static_cast<int32_t>(out.extent.height), 1};
         region.dstOffsets[0] = {at.x, at.y, 0};
         region.dstOffsets[1] = {at.x + static_cast<int32_t>(rect.width), at.y + static_cast<int32_t>(rect.height), 1};
-        vkCmdBlitImage(blit, out.image, VK_IMAGE_LAYOUT_GENERAL, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+        vkCmdBlitImage(blit, src, VK_IMAGE_LAYOUT_GENERAL, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                        &region, VK_FILTER_LINEAR);
     }
     hud::record(blit, w.images[image], w.extent, w.format);  // el HUD también en los generados

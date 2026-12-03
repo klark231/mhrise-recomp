@@ -16,7 +16,9 @@ final class RiseRsz {
 
     private static void each(byte[] data, Visit visit) {
         ByteBuffer b = RisePak.le(data);
-        for (int i = 0; i + 48 <= data.length; i += 4) {
+        // Every byte: the data follows the file's tables, whose length (names, GUIDs) has no alignment, so a prefab can
+        // have it at 386 and the left blade of a pair then kept its PC CRCs while the right one's (at 256) got fixed
+        for (int i = 0; i + 48 <= data.length; i++) {
             if (b.getInt(i) != MAGIC)
                 continue;
             int version = b.getInt(i + 4), count = b.getInt(i + 12);

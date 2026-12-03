@@ -124,7 +124,10 @@ The game's buffers are its own memory, and the GPU can't read that memory direct
 
 The game's 1280x720 (or 1920x1080 docked) window texture is scaled to the screen by FSR 1 (EASU, then RCAS), or a
 plain blit with `no_fsr`. `picture_rect()` places it according to the aspect setting, with black around it when
-letterboxed. LSFG 2x frame generation (with the player's own `Lossless.dll`) can add a generated frame between real
+letterboxed. EASU is a compute pass; RCAS is a fragment pass straight into the swapchain image
+(`shaders/fsr_present.frag`), whose render pass clear is the black around the picture (`fsr_copy`: the compute RCAS and
+a copy, as before). The swapchain's short side is at most 1080 (`full_res_swapchain`): Android's display hardware
+scales it to the screen. LSFG 2x frame generation (with the player's own `Lossless.dll`) can add a generated frame between real
 ones. The FPS counter and the settings panel are drawn by the CPU into a small buffer that is copied on top.
 
 `window.cpp` also handles the frame rate (the game's clock, its MaxFps, the 20/25/40/45/60 limits) and dynamic

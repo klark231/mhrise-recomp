@@ -1,10 +1,13 @@
-// Picture filters when presenting (see filters.h). On the presenting thread, with executor_mutex() held by the caller.
+// Picture filters when presenting (see filters.h). On the presenting thread, with executor_mutex() held by the caller
+// (the game's frames) or g_present_mutex (frame generation's): one Filters each, as their pictures differ in size, and
+// one choice for both, so a generated frame looks like the real ones around it.
 
 #include "nnsdk/nvn/filters.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <mutex>
 
 #include "nnsdk/ini.h"
 #include "nnsdk/nvn/nvn.h"
@@ -20,10 +23,55 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
     return UINT32_MAX;
 }
 
+// The menu's choice, read again when mhr.ini changes (looked at once a second): picture_filter = 1..8 and
+// filter_strength. mhr.ini from before has filter = 1..11 (the Winlator presets): each goes to the nearest of these.
+struct Choice {
+    int effect = 0;
+    float strength = 0.65f;
+};
+
+constexpr int kEffects = 8;
+
+Choice choice() {
+    static std::mutex m;
+    static Choice current;
+    static long long stamp_seen = -1;
+    static std::chrono::steady_clock::time_point checked{};
+    std::lock_guard lock(m);
+    const auto now = std::chrono::steady_clock::now();
+    if (checked != std::chrono::steady_clock::time_point{} && now - checked < std::chrono::seconds(1)) return current;
+    checked = now;
+    const long long stamp = nnsdk::ini::stamp();
+    if (stamp == stamp_seen) return current;
+    stamp_seen = stamp;
+    const nnsdk::ini::Values values = nnsdk::ini::read();
+    auto number = [&](const char* name, float fallback) {
+        const auto it = values.find(name);
+        return it != values.end() ? strtof(it->second.c_str(), nullptr) : fallback;
+    };
+    int effect = static_cast<int>(number("picture_filter", -1));
+    if (effect < 0) {
+        // Game Clarity, Cinematic, Vivid, Competitive, Adaptive Sharpen, Filmic, Arcade, Retro CRT, Upscale Sharp,
+        // Pixel Clean, Anime Edge -> Clarity, Cinematic, Vivid, Bright, Sharpen, Cinematic, Vivid, off, Sharpen, off, Sharpen
+        static constexpr int kOld[12] = {0, 3, 5, 4, 6, 2, 5, 4, 0, 2, 0, 2};
+        const int old = static_cast<int>(number("filter", 0));
+        effect = old >= 1 && old <= 11 ? kOld[old] : 0;
+    }
+    Choice next;
+    next.effect = effect >= 1 && effect <= kEffects ? effect : 0;
+    next.strength = std::clamp(number("filter_strength", 65) / 100.0f, 0.0f, 1.0f);
+    if (next.effect != current.effect || next.strength != current.strength)
+        NVN_LOG("filters: %d at %.0f %%\n", next.effect, next.strength * 100);
+    current = next;
+    return current;
+}
+
 class Filters {
 public:
     bool apply(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D extent, VkImage& image, VkImageView& view) {
-        settings();
+        const Choice now = choice();
+        effect_ = now.effect;
+        strength_ = now.strength;
         if (effect_ <= 0 || failed_ || !src || format != VK_FORMAT_R8G8B8A8_UNORM || !extent.width || !extent.height)
             return false;
         if (!setup() || !target(extent)) return false;
@@ -84,26 +132,6 @@ private:
         VkImageView view = VK_NULL_HANDLE;
     };
 
-    // The menu's choice, read again when mhr.ini changes (looked at once a second).
-    void settings() {
-        const auto now = std::chrono::steady_clock::now();
-        if (checked_ != std::chrono::steady_clock::time_point{} && now - checked_ < std::chrono::seconds(1)) return;
-        checked_ = now;
-        const long long stamp = nnsdk::ini::stamp();
-        if (stamp == stamp_) return;
-        stamp_ = stamp;
-        const nnsdk::ini::Values values = nnsdk::ini::read();
-        auto number = [&](const char* name, float fallback) {
-            const auto it = values.find(name);
-            return it != values.end() ? strtof(it->second.c_str(), nullptr) : fallback;
-        };
-        const int effect = static_cast<int>(number("filter", 0));
-        const float strength = std::clamp(number("filter_strength", 65) / 100.0f, 0.0f, 1.0f);
-        if (effect != effect_ || strength != strength_) NVN_LOG("filters: %d at %.0f %%\n", effect, strength * 100);
-        effect_ = effect >= 1 && effect <= 11 ? effect : 0;
-        strength_ = strength;
-    }
-
     bool fail(const char* why) {
         NVN_LOG("filters: %s; the picture goes out without them\n", why);
         failed_ = true;
@@ -162,7 +190,7 @@ private:
     bool target(VkExtent2D extent) {
         if (out_.image && extent_.width == extent.width && extent_.height == extent.height) return true;
         VkContext* c = vk();
-        if (out_.image) {  // (rare: a new size. The GPU may still read the old one)
+        if (out_.image) {  // (rare: a new size, or frame generation turned on with another. The GPU may still read the old one)
             vkDeviceWaitIdle(c->device);
             vkDestroyImageView(c->device, out_.view, nullptr);
             vkDestroyImage(c->device, out_.image, nullptr);
@@ -201,8 +229,6 @@ private:
     bool failed_ = false, pending_layout_ = false;
     int effect_ = 0;
     float strength_ = 0.65f;
-    long long stamp_ = -1;
-    std::chrono::steady_clock::time_point checked_{};
     PFN_vkCmdPushDescriptorSetKHR push_ = nullptr;
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
@@ -212,12 +238,17 @@ private:
     VkExtent2D extent_{};
 };
 
-Filters g_filters;
+Filters g_filters, g_generated;
 
 }  // namespace
 
 bool apply(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D extent, VkImage& image, VkImageView& view) {
     return g_filters.apply(cmd, src, format, extent, image, view);
+}
+
+bool apply_generated(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D extent, VkImage& image,
+                     VkImageView& view) {
+    return g_generated.apply(cmd, src, format, extent, image, view);
 }
 
 }  // namespace nvn::filters

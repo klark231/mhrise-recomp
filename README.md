@@ -158,7 +158,9 @@ with adb); changing that setting in the menu moves it into the ini.
 | `dock_mode` | Docked mode: the game believes it's on the dock (1080p TV picture, about twice the pixels, and the controls as player 1's Pro Controller). For strong GPUs. Read at start-up. |
 | `no_dynamic_resolution`, `dynres_wide` | Settings → Resolution → Dynamic resolution. Standard (neither): when the GPU can't finish a frame in time the scene goes down in steps to 73 % of the base resolution, starting at full. Wide (`dynres_wide`): nine steps down to 50 %, starting at the lowest after every load and climbing while the GPU keeps up, for weak phones that sit at the floor of the standard range (from a fork by Yamiel78). Off (`no_dynamic_resolution`): always the base. Live. |
 | `no_fsr` | Plain linear scaling to the screen instead of FSR 1. Live. |
-| `filter` | Picture filter over the finished frame, before it's scaled to the screen: 1 Game Clarity, 2 Cinematic, 3 Vivid, 4 Competitive, 5 Adaptive Sharpen, 6 Filmic, 7 Arcade, 8 Retro CRT, 9 Upscale Sharp, 10 Pixel Clean, 11 Anime Edge (Settings → Resolution → Picture filter; off by default, nothing runs then). Live. |
+| `full_res_swapchain` | The swapchain at the screen's own size. By default its short side is at most 1080 (a 1440p screen gets 2400x1080 and the display scales it up for free), which cuts the cost of FSR, the picture filter and presenting on high-resolution screens. Read when the window is made. |
+| `fsr_copy` | FSR's sharpening (RCAS) as before: into an image of its own, then copied to the swapchain with a full-screen clear for the bars. By default it's drawn straight into the swapchain image (one pass less, no copy, no clear). Read when FSR starts. |
+| `picture_filter` | Picture filter over the finished frame (and frame generation's), before it's scaled to the screen: 1 Balanced, 2 Sharpen, 3 Clarity, 4 Vivid, 5 Cinematic, 6 Bright, 7 Warm, 8 Cool (Settings → Resolution → Picture filter; off by default, nothing runs then). The old `filter = 1..11` (Winlator's presets) is read as the nearest of these until the menu sets this. Live. |
 | `filter_strength` | The filter's strength, 0 to 100 (65 by default; the menu has Light 35, Medium 65, Strong 100). Live. |
 | `no_quest_loader_ui` | No Quest Loader section in the MOD UI (reload, quests on and off, exporter); with no quests, the Quest Loader doesn't run at all. Next start. |
 | `no_hud_frametime`, `no_hud_cpu`, `no_hud_gpu`, `no_hud_ram`, `no_hud_shaders` | Performance overlay lines under the FPS counter (Settings → Picture → Performance overlay), all on unless switched off here, each on its own: frame time and 1 % low, the game's CPU use, GPU load (where the phone lets apps read it: kgsl or `/sys/kernel/gpu`), the game's RAM and the phone's, pipelines being built. With any on, the counter is a small box that also shows the real fps under frame generation. Live. |
@@ -369,9 +371,8 @@ touch controls refresh rate setting, the app declared as a game to Android, the 
 shader translates (taken here for the passes not drawn every frame, so the common case stays smooth), and the reuse of
 mixed vertex copies behind their Narwa and Buddy Plaza fix (here for this renderer's vertex gathering).
 
-The picture filters are the ReShade-style presets of [Strikebull12](https://github.com/Strikebull12)'s
-[Winlator Ludashi Plus](https://github.com/Strikebull12/winlator_ludashi_plus) (MIT), from its `window_postfx.frag`,
-run here as a compute pass (`shaders/filters.comp`).
+The picture filters (`shaders/filters.comp`) are the port's own; their sharpening is AMD FidelityFX CAS's
+contrast-adaptive filter (MIT).
 
 Custom quests use the file format of Fexty's [Quest Loader](https://github.com/Fexty12573/RiseQuestLoader) and load
 the way it loads them (written again here on the Lua runtime, not its code).

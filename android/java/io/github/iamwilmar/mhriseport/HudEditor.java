@@ -29,6 +29,7 @@ final class HudEditor extends View {
         android.graphics.Rect gameArea();
     }
 
+    private static final float FRAME_PAD = 3;
     private static final long SAVE_EVERY_MS = 50, REFRESH_EVERY_MS = 200;
 
     private final Host host;
@@ -127,6 +128,7 @@ final class HudEditor extends View {
     private void frameOf(HudLayout.Part p, RectF out) {
         float[] b = p.placed();
         out.set(picture.left + b[0] * sx(), picture.top + b[1] * sy(), picture.left + b[2] * sx(), picture.top + b[3] * sy());
+        out.inset(-FRAME_PAD * density, -FRAME_PAD * density);  // (round the part, its middle where the part's is)
     }
 
     @Override

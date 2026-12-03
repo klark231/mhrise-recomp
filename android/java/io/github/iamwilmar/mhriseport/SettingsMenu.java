@@ -38,9 +38,10 @@ import java.util.function.IntSupplier;
 // are the game's switches: empty files in the game folder (runtime/src/nnsdk/nvn/flags.h) that the game checks once a
 // second. The ones only read at start-up say so in their help.
 final class SettingsMenu {
-    // The picture filters, in the order of runtime/src/nnsdk/nvn/shaders/filters.comp (mhr.ini filter = index)
-    private static final String[] FILTERS = {"Off", "Game Clarity", "Cinematic", "Vivid", "Competitive",
-            "Adaptive Sharpen", "Filmic", "Arcade", "Retro CRT", "Upscale Sharp", "Pixel Clean", "Anime Edge"};
+    // The picture filters, in the order of runtime/src/nnsdk/nvn/shaders/filters.comp (mhr.ini picture_filter = index)
+    private static final int FILTER_COUNT = 9;
+    // mhr.ini filter = 1..11 from before (the Winlator presets): the nearest of today's, as filters.cpp reads it
+    private static final int[] OLD_FILTERS = {0, 3, 5, 4, 6, 2, 5, 4, 0, 2, 0, 2};
 
     static final int PANEL = 0xF0201010, ROW = 0xFF2C1614, EDGE = 0xFFC49646, GOLD = 0xFFE2B65C, CREAM = 0xFFF0E4C8,
             DIM = 0xFFB09C84, RED = 0xFFB0221E, GREEN = 0xFF508E36;
@@ -323,15 +324,29 @@ final class SettingsMenu {
                         + "little cheaper.", "使用 AMD FSR 1 将 720p 画面放大至屏幕。关闭后采用开销较低的线性缩放。"),
                 "no_fsr", true);
         choice(tr("Picture filter", "画面滤镜"),
-                tr("A look over the whole picture, from Winlator Ludashi Plus's presets: sharper detail, film colours, "
-                        + "a CRT screen… One extra pass over each frame: about a millisecond of GPU on a mid-range phone, "
-                        + "nothing when Off. Applies at once.", "整体画面风格，来自 Winlator Ludashi Plus 的预设：更清晰的细节、电影色调、CRT 显示器效果等。"
-                        + "每帧多一次处理，中端手机约占 1 毫秒 GPU，关闭时无开销。立即生效。"),
-                FILTERS, () -> {
-                    String v = ini.get("filter");
-                    int n = v == null ? 0 : parseInt(v);
-                    return n >= 0 && n < FILTERS.length ? n : 0;
-                }, v -> ini.set("filter", v == 0 ? null : Integer.toString(v)));
+                tr("A look over the whole picture. Balanced: a little sharper and livelier. Sharpen: detail only. "
+                        + "Clarity: local contrast for the game's soft look. Vivid: stronger colour. Cinematic: soft "
+                        + "highlights, film tones. Bright: lifted shadows for dark areas. Warm, Cool: colour temperature. "
+                        + "Made not to flicker in motion, and applied to frame generation's frames too. One extra pass "
+                        + "over each frame (well under a millisecond of GPU), nothing when Off. Applies at once.",
+                        "整体画面风格。均衡：略微锐利、色彩更生动。锐化：只增强细节。清晰：增强局部对比，改善画面偏软。鲜艳：更浓的色彩。"
+                        + "电影：柔和高光与电影色调。明亮：提亮暗部，便于看清暗处。暖色、冷色：色温。运动中不闪烁，补帧画面同样生效。"
+                        + "每帧多一次处理（远低于 1 毫秒 GPU），关闭时无开销。立即生效。"),
+                new String[] {tr("Off", "关闭"), tr("Balanced", "均衡"), tr("Sharpen", "锐化"), tr("Clarity", "清晰"),
+                        tr("Vivid", "鲜艳"), tr("Cinematic", "电影"), tr("Bright", "明亮"), tr("Warm", "暖色"),
+                        tr("Cool", "冷色")}, () -> {
+                    String v = ini.get("picture_filter");
+                    if (v == null) {
+                        String old = ini.get("filter");
+                        int o = old == null ? 0 : parseInt(old);
+                        return o >= 1 && o < OLD_FILTERS.length ? OLD_FILTERS[o] : 0;
+                    }
+                    int n = parseInt(v);
+                    return n >= 0 && n < FILTER_COUNT ? n : 0;
+                }, v -> {
+                    ini.set("filter", null);
+                    ini.set("picture_filter", Integer.toString(v));
+                });
         choice(tr("Filter strength", "滤镜强度"),
                 tr("How strong the picture filter is. Applies at once.", "画面滤镜的强度。立即生效。"),
                 new String[] {tr("Light", "弱"), tr("Medium", "中"), tr("Strong", "强")}, () -> {

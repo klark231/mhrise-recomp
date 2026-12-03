@@ -14,6 +14,7 @@
 #include "loader/quest_loader.h"
 #include "loader/map_fix.h"
 #include "loader/hud_layout.h"
+#include "loader/mod_sound.h"
 #include "loader/other_hunters.h"
 #include "loader/tdb71.h"
 #include "loader/tls.h"
@@ -548,6 +549,7 @@ bool initialize_resident(const Module &main, const fs::path &directory,
     lua_rawseti(L, -2, lua_rawlen(L, -2) + 1);
   }
   lua_pop(L, 2);
+  mod_lua::add_sound_player(L, directory.parent_path());  // (before the scripts: PC sound mods require it at load)
   lua_newtable(L);
   lua_pushlightuserdata(L, &tdb);
   lua_pushcclosure(L, find_type, 1);
