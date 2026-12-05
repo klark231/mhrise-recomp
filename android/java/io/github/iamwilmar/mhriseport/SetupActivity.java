@@ -178,15 +178,15 @@ public final class SetupActivity extends Activity {
             "│    rtld, sdk, subsdk0",
             "├─ romfs",
             "│    " + Game.ROMFS_MARKER,
-            "│    … " + Game.UPDATE_MARKER,
+            "│    … " + Game.INTERNATIONAL.updateMarker + " / patch_016",
             tr("└─ DLC (optional)", "└─ DLC（可选）"),
             tr("     <title ID>/romfs", "     <标题 ID>/romfs"),
         }, 0, 1, 4, 7));
-        LinearLayout right = column(cols, tr("GAME VERSION " + Game.VERSION, "游戏版本 " + Game.VERSION));
-        right.addView(notes(tr("Use the ExeFS from this update and the base RomFS with the update applied.\n\n"
+        LinearLayout right = column(cols, tr("GAME VERSIONS", "游戏版本"));
+        right.addView(notes(tr("16.0.1 or 16.0.2 JP (experimental). Use ExeFS and RomFS from the same update.\n\n"
                         + "Setup searches the folder you choose and its subfolders. Keep each DLC’s title ID in its folder name.\n\n"
                         + "Next, choose a writable folder for saves and settings.",
-                "请使用此版本的 ExeFS，以及已合并此更新的完整 RomFS。\n\n"
+                "支持 16.0.1 和日版 16.0.2（实验性）。请使用同一更新版本的 ExeFS 和 RomFS。\n\n"
                         + "程序会检查所选文件夹及其子文件夹。若有 DLC，请保留文件夹名称中的标题 ID。\n\n"
                         + "下一步将选择可写入的数据文件夹，用于存放存档和设置。")));
     }
@@ -406,7 +406,7 @@ public final class SetupActivity extends Activity {
 
         LinearLayout left = panel(cols, tr("GAME FOLDER", "游戏文件夹"));
         left.addView(pathLine(game != null ? game.getPath() : tr("None selected", "尚未选择")));
-        left.addView(check(r.exefs != null, r.exefs != null ? tr("Game version ", "游戏版本 ") + Game.VERSION
+        left.addView(check(r.game != null, r.game != null ? tr("Game version ", "游戏版本 ") + r.game.version
                 : r.exefsProblem != null ? r.exefsProblem.text(chinese)
                 : tr("ExeFS not found. Look for the folder with main and main.npdm.", "未找到 ExeFS。请检查是否包含 main 和 main.npdm。")));
         left.addView(check(r.romfs != null, r.romfs != null ? tr("Game RomFS", "游戏 RomFS")

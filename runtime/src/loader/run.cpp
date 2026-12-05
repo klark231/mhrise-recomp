@@ -18,6 +18,7 @@
 #include "loader/nso.h"
 #include "loader/probe.h"
 #include "loader/tls.h"
+#include "nnsdk/game_build.h"
 #include "nnsdk/host.h"
 
 // Después de nso.h: <link.h> define STB_WEAK y STT_OBJECT como macros.
@@ -121,8 +122,13 @@ int nier_run(const RunConfig& cfg) {
     std::string err;
     if (!init_imports(cfg.nnsdk, err)) die(err);
     if (!load_nso(cfg.exefs + "/main", g_main, err)) die(err);
+    const nnsdk::GameBuild* game = nnsdk::game_build_for_id(g_main.build_id);
+    if (!game) die("unsupported Monster Hunter Rise main build ID");
+    const bool japan = game == &nnsdk::kRiseJapanExperimental;
+    if (japan) printf("[game] MH Rise 16.0.2 JP (experimental)\n");
 #ifdef MHRISE_LUA_DEBUG
-    if (const char* priv = getenv("NIER_INTERNO")) {
+    const char* priv = japan ? nullptr : getenv("NIER_INTERNO");
+    if (priv) {
         const auto scripts = std::filesystem::path(priv) / "reframework" / "autorun";
         // The Lua runtime only starts with a script folder, so there's always one: a script mod added while the game
         // runs then loads in place (the settings menu asks for a reload) instead of waiting for the next start
@@ -140,7 +146,7 @@ int nier_run(const RunConfig& cfg) {
     auto resolve = [&](const ElfSym& s) { return resolve_import(s, have_sdk ? &g_sdk : nullptr); };
     size_t player_update = 0;
 #ifdef MHRISE_LUA_DEBUG
-    if (const char* priv = getenv("NIER_INTERNO"))
+    if (priv)
         player_update = prepare_player_probe(g_main, std::filesystem::path(priv) / "reframework");
 #endif
     if (!relocate(g_main, resolve, err) || !probe::install(g_main, err, player_update) || !tls::patch(g_main, err) ||

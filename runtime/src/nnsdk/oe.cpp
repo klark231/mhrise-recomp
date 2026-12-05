@@ -120,7 +120,8 @@ settings::LanguageCode GetDesiredLanguage() {
 
 void GetDisplayVersion(DisplayVersion* out) {
     memset(out, 0, sizeof *out);
-    strcpy(out->value, "16.0.1");
+    if (const nnsdk::GameBuild* game = nnsdk::active_game_build())
+        strcpy(out->value, game->version);
 }
 
 }  // namespace nn::oe
