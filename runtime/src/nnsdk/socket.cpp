@@ -1,11 +1,9 @@
-// nn::socket (y su API en C, nnsocket*): una consola sin red. Los descriptores son fds reales de bionic, así
+// nn::socket (y su API en C, nnsocket*). Los descriptores son fds reales de bionic, así
 // Poll/Select/Close valen igual para sockets y para los eventfd que el juego sí necesita sin red: el
 // PhysicalSocketServer de WebRTC aborta si EventFd falla y gRPC despierta su poller con otro.
 //
-// Los sockets AF_INET se crean si Android deja (la APK no pide INTERNET: sin el permiso socket() falla y se
-// responde ENETDOWN, como una consola sin red), pero solo hablan con 127.0.0.0/8: conectar o enviar a otra
-// dirección da ENETUNREACH, aunque la Flip tenga Wi-Fi. El resolver solo entiende direcciones numéricas y
-// "localhost"; ningún nombre se resuelve.
+// Local Play routes the game's sockets through the Recomp tunnel or to the active Switch LAN subnet.
+// Offline sockets can use loopback. Name resolution handles numeric addresses and localhost.
 //
 // Las constantes son las del servicio bsd de la consola (FreeBSD: SOL_SOCKET 0xffff, sockaddr con sa_len,
 // MSG_DONTWAIT 0x80, EAI_*) salvo errno y O_NONBLOCK, que ya llegan con los valores de Linux. errno es el de
@@ -34,6 +32,7 @@
 #include <cstring>
 #include <vector>
 
+#include "nnsdk/ldn_lan.h"
 #include "nnsdk/ldn_net.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/types.h"
@@ -199,6 +198,8 @@ void log_offline(const char* what, const sockaddr_in& to) {
     char ip[INET_ADDRSTRLEN] = "?";
     inet_ntop(AF_INET, &to.sin_addr, ip, sizeof ip);
     printf("[socket] %s a %s:%d: sin red\n", what, ip, ntohs(to.sin_port));
+    if (nnsdk::ldn_lan::diagnostics_enabled() && nnsdk::ldn_net::active())
+        nnsdk::ldn_lan::record("socket", "%s blocked destination=%s:%u", what, ip, ntohs(to.sin_port));
 }
 
 bool to_host_addr(const void* p, unsigned len, sockaddr_in* out) {
@@ -265,6 +266,10 @@ int do_socket(int family, int type, int protocol) {
         if (!logged.exchange(true)) printf("[socket] Android no deja crear sockets (sin permiso INTERNET): ENETDOWN\n");
         return fail(ENETDOWN);
     }
+    if (fd >= 0 && nnsdk::ldn_lan::enabled() && (type & ~(kSockNonBlock | kSockCloExec)) == SOCK_DGRAM) {
+        const int on = 1;
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+    }
     return own(fd);
 }
 
@@ -277,6 +282,20 @@ bool is_datagram(int fd) {
 }
 
 bool to_network(const sockaddr_in& in) { return nnsdk::ldn_net::in_network(ntohl(in.sin_addr.s_addr)); }
+
+bool allow_destination(sockaddr_in& in) {
+    if (is_local(in.sin_addr.s_addr)) return true;
+    uint32_t address = ntohl(in.sin_addr.s_addr);
+    if (!nnsdk::ldn_net::lan_destination(address)) return false;
+    in.sin_addr.s_addr = htonl(address);
+    return true;
+}
+
+void observe_game_io(const char* operation, int fd, bool sending, ssize_t result) {
+    if (!nnsdk::ldn_lan::diagnostics_enabled()) return;
+    if (result < 0) nnsdk::ldn_lan::socket_error(operation, fd, errno);
+    else if (nnsdk::ldn_net::active()) nnsdk::ldn_lan::game_io(sending, static_cast<size_t>(result));
+}
 
 // The local port of a socket that sends into the network (bound to any address first if it isn't yet)
 uint16_t network_port(int fd) {
@@ -321,6 +340,20 @@ ssize_t from_network(void* buf, ssize_t r, sockaddr_storage* ss) {
 int do_bind(int fd, const void* addr, unsigned len) {
     sockaddr_in in;
     if (!to_host_addr(addr, len, &in)) return -1;
+    if (nnsdk::ldn_lan::enabled()) {
+        if (!is_local(in.sin_addr.s_addr)) {
+            const uint32_t ip = nnsdk::ldn_net::own_address();
+            const uint32_t own = ip ? ip : nnsdk::ldn_lan::interface_address().ip;
+            if (in.sin_addr.s_addr != htonl(own)) return fail(EADDRNOTAVAIL);
+            // A UDP socket bound to the unicast address misses subnet broadcasts.
+            if (is_datagram(fd)) in.sin_addr.s_addr = htonl(INADDR_ANY);
+        }
+        const int result = ::bind(fd, reinterpret_cast<const sockaddr*>(&in), sizeof in);
+        if (result < 0) nnsdk::ldn_lan::socket_error("bind", fd, errno);
+        else if (in.sin_port && is_datagram(fd))
+            nnsdk::ldn_lan::record("socket", "game UDP bound fd=%d port=%u", fd, ntohs(in.sin_port));
+        return result;
+    }
     if (to_network(in)) in.sin_addr.s_addr = htonl(INADDR_ANY);  // (the network's address is this phone's)
     if (!is_local(in.sin_addr.s_addr)) return fail(EADDRNOTAVAIL);  // no hay más interfaz que lo
     const uint16_t wanted = ntohs(in.sin_port);
@@ -352,11 +385,13 @@ int do_bind(int fd, const void* addr, unsigned len) {
 int do_connect(int fd, const void* addr, unsigned len) {
     sockaddr_in in;
     if (!to_host_addr(addr, len, &in)) return -1;
-    if (!is_local(in.sin_addr.s_addr)) {
+    if (!allow_destination(in)) {
         log_offline(to_network(in) ? "connect (Local Play: UDP only)" : "connect", in);
         return fail(ENETUNREACH);
     }
-    return ::connect(fd, reinterpret_cast<const sockaddr*>(&in), sizeof in);
+    const int result = ::connect(fd, reinterpret_cast<const sockaddr*>(&in), sizeof in);
+    if (result < 0 && nnsdk::ldn_lan::enabled()) nnsdk::ldn_lan::socket_error("connect", fd, errno);
+    return result;
 }
 
 int do_accept(int fd, void* addr, unsigned* len) {
@@ -401,20 +436,28 @@ ssize_t do_recvfrom(int fd, void* buf, size_t n, int flags, void* addr, unsigned
     }
     const ssize_t r = ::recvfrom(fd, buf, n, host_msg_flags(flags), want ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
                                  want ? &sl : nullptr);
+    observe_game_io("recvfrom", fd, false, r);
     if (r >= 0 && want) from_host_addr(ss, addr, len);
     return r;
 }
 
 ssize_t do_sendto(int fd, const void* buf, size_t n, int flags, const void* addr, unsigned len) {
-    if (!addr) return ::send(fd, buf, n, host_msg_flags(flags) | kSendFlags);
+    if (!addr) {
+        const ssize_t r = ::send(fd, buf, n, host_msg_flags(flags) | kSendFlags);
+        observe_game_io("send", fd, true, r);
+        return r;
+    }
     sockaddr_in in;
     if (!to_host_addr(addr, len, &in)) return -1;
     if (to_network(in)) return send_to_network(fd, buf, n, in);
-    if (!is_local(in.sin_addr.s_addr)) {
+    if (!allow_destination(in)) {
         log_offline("sendto", in);
         return fail(ENETUNREACH);
     }
-    return ::sendto(fd, buf, n, host_msg_flags(flags) | kSendFlags, reinterpret_cast<const sockaddr*>(&in), sizeof in);
+    const ssize_t r = ::sendto(fd, buf, n, host_msg_flags(flags) | kSendFlags,
+                               reinterpret_cast<const sockaddr*>(&in), sizeof in);
+    observe_game_io("sendto", fd, true, r);
+    return r;
 }
 
 // Los datos auxiliares (cmsg) tienen otra cabecera en Linux; sin red nadie los necesita: no se mandan y al recibir
@@ -433,7 +476,7 @@ ssize_t do_sendmsg(int fd, const MsgHdr* m, int flags) {
             }
             return send_to_network(fd, flat.data(), flat.size(), in);
         }
-        if (!is_local(in.sin_addr.s_addr)) {
+        if (!allow_destination(in)) {
             log_offline("sendmsg", in);
             return fail(ENETUNREACH);
         }
@@ -442,7 +485,9 @@ ssize_t do_sendmsg(int fd, const MsgHdr* m, int flags) {
     }
     h.msg_iov = m->iov;
     h.msg_iovlen = m->iovlen;
-    return ::sendmsg(fd, &h, host_msg_flags(flags) | kSendFlags);
+    const ssize_t r = ::sendmsg(fd, &h, host_msg_flags(flags) | kSendFlags);
+    observe_game_io("sendmsg", fd, true, r);
+    return r;
 }
 
 ssize_t do_recvmsg(int fd, MsgHdr* m, int flags) {
@@ -475,7 +520,10 @@ ssize_t do_recvmsg(int fd, MsgHdr* m, int flags) {
     }
     h.msg_iov = m->iov;
     h.msg_iovlen = m->iovlen;
+    for (size_t i = 0; i < h.msg_iovlen; ++i)
+        nnsdk::watch::before_kernel_write(h.msg_iov[i].iov_base, h.msg_iov[i].iov_len);
     const ssize_t r = ::recvmsg(fd, &h, host_msg_flags(flags));
+    observe_game_io("recvmsg", fd, false, r);
     if (r >= 0) {
         if (m->name) from_host_addr(ss, m->name, &m->namelen);
         m->controllen = 0;
@@ -789,7 +837,7 @@ const char* gai_error(int code) {
 namespace nn::socket {
 
 Result Initialize(const Config&) {
-    printf("[socket] Initialize: consola sin red (solo 127.0.0.1)\n");
+    printf("[socket] Initialize: %s\n", nnsdk::ldn_lan::enabled() ? "Switch LAN" : "Recomp Local Play");
     return ResultSuccess;
 }
 Result Finalize() { return ResultSuccess; }

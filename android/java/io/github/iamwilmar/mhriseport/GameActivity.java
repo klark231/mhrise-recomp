@@ -6,6 +6,7 @@ import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.widget.Toast;
 import android.graphics.PixelFormat;
 import android.os.Bundle;
@@ -142,6 +143,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         return lua;
     }
     private boolean shown;
+    private WifiManager.MulticastLock lanMulticastLock;
+    private LanDiagnostics lanDiagnostics;
     private Vibrator vibrator;
     private CaptureButton capture;  // the floating capture button, while Debug → Capture button is on
     private WindowManager.LayoutParams captureLp;
@@ -149,7 +152,24 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     @Override
     protected void onCreate(Bundle state) {
         noteLastExit();  // (before the game starts and opens its log)
+        File data = SettingsMenu.gameFolder(this);
+        Ini settings = new Ini(data);
+        boolean switchLan = data != null && settings.on("ldn_mitm");
+        boolean lanDiagnosticsEnabled = switchLan && settings.on("ldn_diagnostics");
+        if (switchLan) {
+            WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
+            if (wifi != null) {
+                try {
+                    lanMulticastLock = wifi.createMulticastLock("MH Rise local play");
+                    lanMulticastLock.setReferenceCounted(false);
+                    lanMulticastLock.acquire();
+                } catch (SecurityException e) {
+                    android.util.Log.w("MHRise", "Could not enable Wi-Fi broadcast reception", e);
+                }
+            }
+        }
         super.onCreate(state);
+        if (lanDiagnosticsEnabled) lanDiagnostics = new LanDiagnostics(this, data);
         // Expand into the cutout (Settings → Display): the game's window over the strip beside the camera too
         File cutoutFolder = SettingsMenu.gameFolder(this);
         if (cutoutFolder != null && new Ini(cutoutFolder).on("cutout")) {
@@ -280,6 +300,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     @Override
     protected void onResume() {
         super.onResume();
+        if (lanDiagnostics != null) lanDiagnostics.activity("resumed");
         resumed = true;
         RuntimeLifecycle.update(true, false);
         if (modUi != null) modUi.onResume();
@@ -288,6 +309,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     @Override
     protected void onPause() {
+        if (lanDiagnostics != null) lanDiagnostics.activity("paused");
         if (modUi != null) modUi.onPause();
         applyTurbo(false);
         if (pad != null) pad.releaseAll();  // (un dedo que se queda en un botón al irse la app no lo deja pulsado)
@@ -363,6 +385,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     @Override
     protected void onDestroy() {
+        if (lanDiagnostics != null) lanDiagnostics.close();
+        if (lanMulticastLock != null && lanMulticastLock.isHeld()) lanMulticastLock.release();
         // NativeActivity will tear down the runtime. Let parked threads finish cleanup with audio paused.
         RuntimeLifecycle.update(false, true);
         if (modUi != null) modUi.dispose();

@@ -3,9 +3,13 @@
 // SetLocalNetworkMode(true) (Local Play, ldn.cpp, which reaches other players through hub servers or directly) the
 // request is accepted: IsNetworkAvailable says yes and the game goes on to nn::ldn.
 
+#include <arpa/inet.h>
+
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 
+#include "nnsdk/ldn_lan.h"
 #include "nnsdk/types.h"
 
 struct in_addr;
@@ -42,10 +46,28 @@ bool IsNetworkAvailable() { return g_accepted.load(); }
 // En la consola enseña el applet de error de red; aquí no hay nada que el usuario pueda arreglar: false.
 bool HandleNetworkRequestErrorResult() { return false; }
 
-// Sin red no se tocan las salidas: el juego las inicializa a -1 y solo las lee si hay éxito.
-Result GetCurrentPrimaryIpAddress(in_addr*) { return kResultNoInternetConnection; }
-Result GetCurrentPrimaryIpAddress(socket::InAddr*) { return kResultNoInternetConnection; }
-Result GetCurrentIpConfigInfo(in_addr*, in_addr*, in_addr*, in_addr*, in_addr*) { return kResultNoInternetConnection; }
+Result GetCurrentIpConfigInfo(in_addr* ip, in_addr* mask, in_addr* gateway, in_addr* dns1, in_addr* dns2) {
+    if (!nnsdk::ldn_lan::enabled()) return kResultNoInternetConnection;
+    const auto local = nnsdk::ldn_lan::interface_address();
+    if (!local.ip) return kResultNoInternetConnection;
+    if (ip) ip->s_addr = htonl(local.ip);
+    if (mask) mask->s_addr = htonl(local.mask);
+    if (gateway) gateway->s_addr = 0;
+    if (dns1) dns1->s_addr = 0;
+    if (dns2) dns2->s_addr = 0;
+    return ResultSuccess;
+}
+
+Result GetCurrentPrimaryIpAddress(in_addr* ip) {
+    return GetCurrentIpConfigInfo(ip, nullptr, nullptr, nullptr, nullptr);
+}
+
+Result GetCurrentPrimaryIpAddress(socket::InAddr* ip) {
+    in_addr address{};
+    const auto result = GetCurrentPrimaryIpAddress(&address);
+    if (result.value == 0 && ip) memcpy(ip, &address.s_addr, sizeof address.s_addr);
+    return result;
+}
 Result GetCurrentProxySetting(ProxySetting*) { return kResultNoInternetConnection; }
 
 }  // namespace nn::nifm

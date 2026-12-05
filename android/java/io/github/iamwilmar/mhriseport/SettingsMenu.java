@@ -644,6 +644,18 @@ final class SettingsMenu {
     }
 
     private void buildMultiplayer() {
+        flag(tr("Switch LAN (ldn_mitm)", "Switch 局域网联机（ldn_mitm）"),
+                tr("Use the game's Local Play with a Switch running ldn_mitm on the same LAN. Restart the app after changing this setting.",
+                   "与运行 ldn_mitm 的 Switch 接入同一局域网后，在游戏里选择「本地联机」。更改后请重新启动应用。"),
+                "ldn_mitm", false);
+        flag(tr("LAN diagnostics", "联机诊断日志"),
+                tr("Records Wi-Fi changes, room joins and disconnect causes in lan-diagnostics.log. It only runs with Switch LAN enabled. Restart the app after changing this setting.",
+                   "将 Wi-Fi 变化、进房和断开原因记录到 lan-diagnostics.log。仅在开启 Switch 局域网联机时运行。更改后请重新启动应用。"),
+                "ldn_diagnostics", false);
+        if (has("ldn_mitm")) {
+            note(tr("Hub servers and direct host settings below apply to Recomp multiplayer.",
+                    "下方的服务器和直连主机设置用于 Recomp 联机。"));
+        }
         note(tr("Local Play over the internet: hubs you create in the game's Local Play are listed on the hub servers below, "
                 + "and searching for hubs shows the ones there. Only MH Rise players are listed (not MHGU's). No port "
                 + "forwarding needed.", "通过互联网使用「本地联机」。创建或搜索集会区域时会使用下列服务器，只显示《崛起》的玩家，无需端口转发。"));
@@ -2085,6 +2097,7 @@ final class SettingsMenu {
 
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
+        "ldn_mitm", "ldn_diagnostics",
         "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
