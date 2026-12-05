@@ -25,6 +25,7 @@ final class LayoutFiles {
 
     static final int MAX_SIDE = 256;
     private static final int MAX_ENTRY = 4 << 20;  // (a picture or the json: more than this isn't ours)
+    private static final int MAX_PICTURE_BYTES = 64 << 20;
 
     // An image from the system's picker, made small enough for a button
     static Bitmap readImage(ContentResolver cr, Uri uri) throws IOException {
@@ -64,9 +65,9 @@ final class LayoutFiles {
                 throw new IOException(e.getMessage());
             }
             zip.closeEntry();
-            for (Controls.Ctl c : Controls.Ctl.values()) {
-                if (!cfg.image[c.ordinal()]) continue;
-                zip.putNextEntry(new ZipEntry("images/" + c.name() + ".png"));
+            for (Controls.Control c : cfg.controls) {
+                if (!c.image) continue;
+                zip.putNextEntry(new ZipEntry("images/" + c.id + ".png"));
                 zip.write(Files.readAllBytes(cfg.imageFile(c).toPath()));
                 zip.closeEntry();
             }
@@ -78,6 +79,7 @@ final class LayoutFiles {
     static void importFrom(Controls cfg, ContentResolver cr, Uri uri) throws IOException {
         String json = null;
         java.util.Map<String, byte[]> pictures = new java.util.HashMap<>();
+        int pictureBytes = 0;
         InputStream is = cr.openInputStream(uri);
         if (is == null) throw new IOException("can't read it");
         try (ZipInputStream zip = new ZipInputStream(is)) {
@@ -88,16 +90,16 @@ final class LayoutFiles {
                     json = new String(read(zip), StandardCharsets.UTF_8);
                 } else if (name.startsWith("images/") && name.endsWith(".png")) {
                     String ctl = name.substring(7, name.length() - 4);
-                    try {
-                        Controls.Ctl.valueOf(ctl);  // (only our controls' names: nothing else is written)
-                    } catch (IllegalArgumentException unknown) {
-                        continue;
-                    }
+                    if (!Controls.isControlId(ctl)) continue;
                     byte[] data = read(zip);
                     BitmapFactory.Options o = new BitmapFactory.Options();
                     o.inJustDecodeBounds = true;
                     BitmapFactory.decodeByteArray(data, 0, data.length, o);
-                    if (o.outWidth > 0 && o.outHeight > 0) pictures.put(ctl, data);
+                    if (o.outWidth > 0 && o.outWidth <= MAX_SIDE && o.outHeight > 0 && o.outHeight <= MAX_SIDE) {
+                        byte[] previous = pictures.put(ctl, data);
+                        pictureBytes += data.length - (previous == null ? 0 : previous.length);
+                        if (pictureBytes > MAX_PICTURE_BYTES) throw new IOException("too many pictures in layout");
+                    }
                 }
             }
         }
@@ -109,11 +111,18 @@ final class LayoutFiles {
         }
         File dir = cfg.imagesDir();
         dir.mkdirs();
-        for (Controls.Ctl c : Controls.Ctl.values()) cfg.imageFile(c).delete();
-        for (java.util.Map.Entry<String, byte[]> p : pictures.entrySet())
-            try (FileOutputStream out = new FileOutputStream(new File(dir, p.getKey() + ".png"))) {
-                out.write(p.getValue());
+        File[] oldPictures = dir.listFiles((folder, name) -> name.endsWith(".png")
+                && Controls.isControlId(name.substring(0, name.length() - 4)));
+        if (oldPictures != null) {
+            for (File picture : oldPictures) picture.delete();
+        }
+        for (Controls.Control c : cfg.controls) {
+            byte[] data = pictures.get(c.id);
+            if (data == null) continue;
+            try (FileOutputStream out = new FileOutputStream(cfg.imageFile(c))) {
+                out.write(data);
             }
+        }
         cfg.rescanImages();
     }
 

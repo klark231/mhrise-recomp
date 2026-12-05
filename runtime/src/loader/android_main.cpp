@@ -353,6 +353,8 @@ struct PadSettings {
 };
 std::mutex g_pad_mutex;
 PadSettings g_pad;
+// Serialize physical input events with mapping changes so old outputs cannot be published after a group switch.
+std::mutex g_pad_input_mutex;
 
 // The buttons a mapped key presses; false if the key keeps its usual meaning
 bool mapped_key(int32_t keycode, uint64_t* out) {
@@ -615,6 +617,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         // La lectura (por posición o por nombre) solo cuenta para A/B/X/Y: las demás teclas (volumen, atrás, las de otros
         // dispositivos) no preguntan por ella, y así no sueltan los botones de un mando al cambiar la de otro.
         const int32_t keycode = AKeyEvent_getKeyCode(event);
+        std::lock_guard input_lock(g_pad_input_mutex);
         const bool face = keycode == AKEYCODE_BUTTON_A || keycode == AKEYCODE_BUTTON_B || keycode == AKEYCODE_BUTTON_X ||
                           keycode == AKEYCODE_BUTTON_Y;
         uint64_t bit = 0;
@@ -647,6 +650,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
     }
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
         (AInputEvent_getSource(event) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
+        std::lock_guard input_lock(g_pad_input_mutex);
         auto axis = [&](int32_t a) { return AMotionEvent_getAxisValue(event, a, 0); };
         PadSettings set;
         {
@@ -823,8 +827,11 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
             env->ReleaseLongArrayElements(mapping, p, JNI_ABORT);
         }
     }
+    std::lock_guard input_lock(g_pad_input_mutex);
+    bool bindings_changed;
     {
         std::lock_guard lock(g_pad_mutex);
+        bindings_changed = g_pad.combos != set.combos || g_pad.mapping != set.mapping;
         g_pad = std::move(set);
         printf("[entrada] mando: zona muerta %.0f %%, gatillos desde %.0f %%, stick derecho %s, %zu combo(s)\n",
                g_pad.deadzone * 100.0f, g_pad.trigger * 100.0f,
@@ -834,6 +841,12 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
             printf("[input] controller key %d mapped to %#llx\n", key, static_cast<unsigned long long>(buttons));
     }
     g_key_buttons = 0;  // (a key held while its mapping changed would stay pressed)
+    if (bindings_changed) {
+        g_axis_buttons = 0;
+        g_axis_forced = 0;
+        g_input.latched = 0;
+        g_input.latched_until_ns = 0;
+    }
     publish();
 }
 

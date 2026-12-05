@@ -3,6 +3,19 @@ package io.github.iamwilmar.mhriseport;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.regex.Pattern;
+
 // Los ajustes de los controles, guardados en las preferencias de la app ("controles"): los táctiles (si se ven, su
 // opacidad y tamaño, la vibración, deslizar de un botón a otro, la zona muerta de sus sticks), dónde está cada control,
 // los combos (un botón en pantalla, o uno del mando, que pulsa varios de la consola) y el mando físico (zona muerta,
@@ -37,11 +50,52 @@ final class Controls {
     // Los controles en pantalla. Cada uno: dónde está su centro (fracción del ancho y del alto de la pantalla), su tamaño
     // (1: el suyo) y si se ve.
     enum Ctl {
-        LSTICK, RSTICK, DPAD, A, B, X, Y, L, R, ZL, ZR, MINUS, PLUS, L3, R3, MENU, MOD, COMBO1, COMBO2, COMBO3, COMBO4,
-        COMBO5, COMBO6, COMBO7, COMBO8;
+        LSTICK, RSTICK, DPAD, A, B, X, Y, L, R, ZL, ZR, MINUS, PLUS, L3, R3, MENU, MOD, COMBO
+    }
 
-        boolean combo() { return ordinal() >= COMBO1.ordinal(); }
-        int comboIndex() { return ordinal() - COMBO1.ordinal(); }
+    static final class ComboGroup {
+        String name;
+        boolean enabled;
+
+        ComboGroup(String name, boolean enabled) {
+            this.name = name;
+            this.enabled = enabled;
+        }
+    }
+
+    static final class Control {
+        final Ctl kind;
+        final String id;
+        final float[] home, place;
+        boolean shown, hold, image, fit;
+        int shape, icon, alpha, color, outline;
+        String label;
+        long combo, comboPad;
+        int comboKey;
+        ComboGroup group;
+
+        Control(Ctl kind, String id, float[] home) {
+            this.kind = kind;
+            this.id = id;
+            this.home = home;
+            place = new float[3];
+            resetLayout();
+        }
+
+        boolean combo() { return kind == Ctl.COMBO; }
+        boolean enabled() { return !combo() || (combo != 0 && group.enabled); }
+
+        void resetLayout() {
+            System.arraycopy(home, 0, place, 0, place.length);
+            shown = kind != Ctl.RSTICK;
+            shape = icon = color = 0;
+            fit = false;
+            alpha = outline = 100;
+            if (!combo()) {
+                hold = false;
+                label = null;
+            }
+        }
     }
 
     // La disposición tradicional: la de un mando, con todo a la vista. Sticks arriba a la izquierda y abajo a la derecha
@@ -75,9 +129,8 @@ final class Controls {
         {0.48f, 0.56f, 1}, // COMBO8
     };
 
-    // Combos are also the layout editor's added buttons (Add, or Copy as a new button): every button on the screen
-    // that isn't one of the console's is a combo, so a controller button can always fire it too.
-    static final int COMBOS = 8;
+    private static final int LEGACY_COMBOS = 8;
+    private static final Pattern COMBO_ID = Pattern.compile("COMBO(?:[1-8]|_[0-9a-f]{32})");
 
     // A button's look in the layout editor: its shape (0 its own) and an icon instead of its letters (0 none)
     static final String[] SHAPES = {"Its own", "Circle", "Rounded square", "Square"};
@@ -100,28 +153,14 @@ final class Controls {
     boolean stickPress = true;  // un toque corto en un stick es L3 / R3
     boolean cameraSwipe = true; // dragging on the game (away from the controls) turns the camera
     int swipeSpeed = 100;       // %: how far the camera turns for a drag
-    final float[][] place = new float[Ctl.values().length][3];
-    final boolean[] shown = new boolean[Ctl.values().length];
-    final int[] shape = new int[Ctl.values().length];  // SHAPES
-    final int[] icon = new int[Ctl.values().length];   // ICONS
-    final boolean[] hold = new boolean[Ctl.values().length];  // tap to hold: a tap presses it, the next tap lets go
-    final int[] alpha = new int[Ctl.values().length];   // % of the overall opacity (100: as the others)
-    final int[] color = new int[Ctl.values().length];   // COLORS
-    final String[] label = new String[Ctl.values().length];  // its own text instead of its letters (null: none)
-    final boolean[] image = new boolean[Ctl.values().length];  // a picture of the player's (imageFile) instead of the drawing
-    final int[] outline = new int[Ctl.values().length];  // the edge's width, % of its usual (0: none)
-    final boolean[] fit = new boolean[Ctl.values().length];  // the picture in its own shape (and touched there), not cut to the button's
-    private final java.io.File images;  // where those pictures are kept (the app's own files: they stay)
+    final List<Control> controls = new ArrayList<>();
+    final ComboGroup common = new ComboGroup("", true);
+    final List<ComboGroup> groups = new ArrayList<>();
+    private final java.io.File images;
     int imageVersion;  // goes up when a picture changes (TouchPad loads them again)
     boolean grid = false;  // the layout editor's grid: shown, and what's dragged snaps to it
-    // Los combos
-    final long[] combo = new long[COMBOS];     // los botones que pulsa (0: ninguno, y no sale en pantalla)
-    // Button mapping: the controller key (an Android keycode) that presses each of BUTTONS instead of its own
-    // (0: the usual one). Analog triggers count as L2 / R2 and a hat as the d-pad keys (android_main.cpp).
+    // Analog triggers count as L2 / R2 and a hat as the d-pad keys (android_main.cpp).
     final int[] mapKey = new int[BUTTONS.length];
-    final long[] comboPad = new long[COMBOS];  // el botón (o los dos) del mando que lo dispara (0: ninguno)
-    // A controller or keyboard key of any kind that fires it too (an Android keycode; 0: none), as the button mapping
-    final int[] comboKey = new int[COMBOS];
     // El mando físico
     int padDeadzone = 12;   // % del recorrido del stick
     int trigger = 35;       // % del recorrido de un gatillo analógico desde el que cuenta como ZL / ZR
@@ -132,39 +171,76 @@ final class Controls {
     Controls(Context context) {
         prefs = context.getSharedPreferences("controles", Context.MODE_PRIVATE);
         images = new java.io.File(context.getFilesDir(), "touch_images");
-        resetLayout();
+        groups.add(common);
+        for (Ctl kind : Ctl.values()) {
+            if (kind == Ctl.COMBO) break;
+            controls.add(new Control(kind, kind.name(), HOME[kind.ordinal()]));
+        }
         load();
+        rescanImages();
     }
 
-    // Everything shows except the right stick: camera swipe turns the camera instead (Show / hide brings it back)
-    static boolean shownByDefault(Ctl c) { return c != Ctl.RSTICK; }
+    Control control(Ctl kind) { return controls.get(kind.ordinal()); }
 
     void resetLayout() {
-        for (Ctl c : Ctl.values()) {
-            place[c.ordinal()] = HOME[c.ordinal()].clone();
-            shown[c.ordinal()] = shownByDefault(c);
-            shape[c.ordinal()] = icon[c.ordinal()] = color[c.ordinal()] = 0;
-            hold[c.ordinal()] = false;
-            alpha[c.ordinal()] = 100;
-            outline[c.ordinal()] = 100;
-            fit[c.ordinal()] = false;
-            label[c.ordinal()] = null;  // (pictures stay: Remove takes one away)
-        }
+        for (Control c : controls) c.resetLayout();
     }
 
-    // An added button's name: "Button n" for one of a single button, "Combo n" for several, each counted on its own in
-    // the combos' order (an empty one: "Combo n" by its place)
-    String comboName(int i) {
-        if (combo[i] == 0) return "Empty " + (i + 1);
-        boolean single = Long.bitCount(combo[i]) == 1;
-        int n = 0;
-        for (int k = 0; k <= i; k++)
-            if (combo[k] != 0 && (Long.bitCount(combo[k]) == 1) == single) n++;
+    String name(Control c) {
+        if (!c.combo()) return label(c.kind);
+        if (c.label != null && !c.label.isEmpty()) return c.label;
+        boolean single = Long.bitCount(c.combo) == 1;
+        int n = 1;
+        for (Control other : controls) {
+            if (other == c) break;
+            if (other.group == c.group && (Long.bitCount(other.combo) == 1) == single) n++;
+        }
         return (single ? "Button " : "Combo ") + n;
     }
 
-    // A control's name in the menus (combos by comboName)
-    String name(Ctl c) { return c.combo() ? comboName(c.comboIndex()) : label(c); }
+    Control newCombo(ComboGroup group) {
+        Control c = new Control(Ctl.COMBO, "COMBO_" + UUID.randomUUID().toString().replace("-", ""), comboHome(group));
+        c.group = group;
+        return c;
+    }
+
+    private float[] comboHome(ComboGroup group) {
+        // When all positions have been used, reuse one from an inactive group first.
+        float[] reusable = null;
+        for (int slot = 0; slot < LEGACY_COMBOS + 12; slot++) {
+            float[] p = slot < LEGACY_COMBOS ? HOME[Ctl.COMBO.ordinal() + slot]
+                    : new float[] {0.69f - 0.07f * ((slot - LEGACY_COMBOS) % 6),
+                                   0.24f + 0.44f * ((slot - LEGACY_COMBOS) / 6), 1};
+            boolean taken = false, inUse = false;
+            for (Control c : controls) {
+                if (!c.combo() || Math.abs(c.place[0] - p[0]) >= 0.025f || Math.abs(c.place[1] - p[1]) >= 0.025f) continue;
+                taken = true;
+                inUse |= c.group == group || c.group == common || c.enabled();
+            }
+            if (!taken) return p;
+            if (!inUse && reusable == null) reusable = p;
+        }
+        return reusable == null ? new float[] {0.5f, 0.5f, 1} : reusable;
+    }
+
+    void removeButton(Control c) {
+        controls.remove(c);
+        if (c.image) clearImage(c);
+    }
+
+    void removeGroup(ComboGroup group) {
+        for (Control c : controls)
+            if (c.group == group) c.group = common;
+        groups.remove(group);
+    }
+
+    void bindComboKey(Control c, int key) {
+        if (key != 0) {
+            for (Control other : controls)
+                if (other.group == c.group && other.comboKey == key) other.comboKey = 0;
+        }
+        c.comboKey = key;
+    }
 
     // A control's name in the menus
     static String label(Ctl c) {
@@ -195,46 +271,62 @@ final class Controls {
         trigger = prefs.getInt("gatillo", trigger);
         rightAxes = prefs.getInt("stick_derecho", rightAxes);
         for (int i = 0; i < BUTTONS.length; i++) mapKey[i] = prefs.getInt("map_key" + i, 0);
-        for (int i = 0; i < COMBOS; i++) {
-            combo[i] = prefs.getLong("combo" + i, 0);
-            comboPad[i] = prefs.getLong("combo_mando" + i, 0);
-            comboKey[i] = prefs.getInt("combo_key" + i, 0);
-        }
         grid = prefs.getBoolean("grid", grid);
-        // "LSTICK:0.12,0.46,1,1,0,0,0;..." (x, y, tamaño, se ve, forma, icono, tap to hold): lo que no esté, como viene
+        String json = prefs.getString("layout_json", null);
+        if (json != null) {
+            try {
+                fromJson(new JSONObject(json));
+                return;
+            } catch (JSONException ignored) {
+                // Fall back to the previous preference format.
+            }
+        }
+        loadLegacyLayout();
+    }
+
+    private void loadLegacyLayout() {
+        for (int i = 0; i < LEGACY_COMBOS; i++) {
+            long mask = prefs.getLong("combo" + i, 0);
+            if (mask == 0) continue;
+            Control c = new Control(Ctl.COMBO, "COMBO" + (i + 1), HOME[Ctl.COMBO.ordinal() + i]);
+            c.combo = mask;
+            c.comboPad = prefs.getLong("combo_mando" + i, 0);
+            c.comboKey = prefs.getInt("combo_key" + i, 0);
+            c.group = common;
+            controls.add(c);
+        }
         for (String item : prefs.getString("disposicion", "").split(";")) {
             String[] kv = item.split(":");
             if (kv.length != 2) continue;
-            try {
-                Ctl c = Ctl.valueOf(kv[0]);
-                String[] v = kv[1].split(",");
-                place[c.ordinal()][0] = Float.parseFloat(v[0]);
-                place[c.ordinal()][1] = Float.parseFloat(v[1]);
-                place[c.ordinal()][2] = Float.parseFloat(v[2]);
-                shown[c.ordinal()] = v.length < 4 || !v[3].equals("0");
-                if (v.length >= 7) {  // (look and tap to hold: layouts from before them have neither)
-                    shape[c.ordinal()] = Math.max(0, Math.min(SHAPES.length - 1, Integer.parseInt(v[4])));
-                    icon[c.ordinal()] = Math.max(0, Math.min(ICONS.length - 1, Integer.parseInt(v[5])));
-                    hold[c.ordinal()] = v[6].equals("1");
+            for (Control c : controls) {
+                if (!c.id.equals(kv[0])) continue;
+                try {
+                    String[] v = kv[1].split(",");
+                    c.place[0] = Float.parseFloat(v[0]);
+                    c.place[1] = Float.parseFloat(v[1]);
+                    c.place[2] = Float.parseFloat(v[2]);
+                    c.shown = v.length < 4 || !v[3].equals("0");
+                    if (v.length >= 7) {
+                        c.shape = clampInt(Integer.parseInt(v[4]), 0, SHAPES.length - 1);
+                        c.icon = clampInt(Integer.parseInt(v[5]), 0, ICONS.length - 1);
+                        c.hold = v[6].equals("1");
+                    }
+                    if (v.length >= 9) {
+                        c.alpha = clampInt(Integer.parseInt(v[7]), 10, 100);
+                        c.color = clampInt(Integer.parseInt(v[8]), 0, COLORS.length - 1);
+                    }
+                    if (v.length >= 11) {
+                        c.outline = clampInt(Integer.parseInt(v[9]), 0, 300);
+                        c.fit = v[10].equals("1");
+                    }
+                } catch (RuntimeException ignored) {
+                    // Keep defaults for the fields missing from an older or damaged layout.
                 }
-                if (v.length >= 9) {
-                    alpha[c.ordinal()] = Math.max(10, Math.min(100, Integer.parseInt(v[7])));
-                    color[c.ordinal()] = Math.max(0, Math.min(COLORS.length - 1, Integer.parseInt(v[8])));
-                }
-                if (v.length >= 11) {
-                    outline[c.ordinal()] = Math.max(0, Math.min(300, Integer.parseInt(v[9])));
-                    fit[c.ordinal()] = v[10].equals("1");
-                }
-            } catch (RuntimeException ignored) {
-                // (un control que ya no existe, o un número roto: queda el de siempre)
+                break;
             }
         }
-        for (Ctl c : Ctl.values()) {
-            label[c.ordinal()] = prefs.getString("label_" + c.name(), null);
-            image[c.ordinal()] = new java.io.File(images, c.name() + ".png").isFile();
-        }
-        // Layouts saved before camera swipe had the right stick on: hide it once, like a new install
-        if (prefs.getInt("layout_version", 1) < 2) shown[Ctl.RSTICK.ordinal()] = false;
+        for (Control c : controls) c.label = prefs.getString("label_" + c.id, null);
+        if (prefs.getInt("layout_version", 1) < 2) control(Ctl.RSTICK).shown = false;
     }
 
     void save() {
@@ -247,88 +339,83 @@ final class Controls {
     }
 
     private SharedPreferences.Editor edit() {
-        StringBuilder layout = new StringBuilder();
-        for (Ctl c : Ctl.values()) {
-            float[] p = place[c.ordinal()];
-            layout.append(c.name()).append(':').append(p[0]).append(',').append(p[1]).append(',').append(p[2]).append(',')
-                    .append(shown[c.ordinal()] ? '1' : '0').append(',').append(shape[c.ordinal()]).append(',')
-                    .append(icon[c.ordinal()]).append(',').append(hold[c.ordinal()] ? '1' : '0').append(',')
-                    .append(alpha[c.ordinal()]).append(',').append(color[c.ordinal()]).append(',')
-                    .append(outline[c.ordinal()]).append(',').append(fit[c.ordinal()] ? '1' : '0').append(';');
-        }
         SharedPreferences.Editor e = prefs.edit();
-        e.putBoolean("tactil", touchOn).putInt("opacidad", opacity).putInt("tamano", size).putInt("vibracion", vibration)
-                .putBoolean("deslizar", slide).putInt("zona_tactil", touchDeadzone).putBoolean("toque_stick", stickPress)
+        e.putBoolean("tactil", touchOn).putInt("vibracion", vibration)
                 .putInt("zona_mando", padDeadzone).putInt("gatillo", trigger).putInt("stick_derecho", rightAxes)
-                .putBoolean("camera_swipe", cameraSwipe).putInt("swipe_speed", swipeSpeed).putBoolean("grid", grid)
-                .putString("disposicion", layout.toString()).putInt("layout_version", 2);
-        for (int i = 0; i < COMBOS; i++)
-            e.putLong("combo" + i, combo[i]).putLong("combo_mando" + i, comboPad[i]).putInt("combo_key" + i, comboKey[i]);
-        for (Ctl c : Ctl.values()) {
-            String l = label[c.ordinal()];
-            if (l == null || l.isEmpty()) e.remove("label_" + c.name());
-            else e.putString("label_" + c.name(), l);
+                .putBoolean("grid", grid);
+        try {
+            e.putString("layout_json", toJson().toString());
+        } catch (JSONException ex) {
+            android.util.Log.e("Controls", "Could not save layout", ex);
         }
         for (int i = 0; i < BUTTONS.length; i++) e.putInt("map_key" + i, mapKey[i]);
         return e;
     }
 
-    // A control's picture (a PNG the app made from the player's image, at most 256 pixels a side)
-    java.io.File imageFile(Ctl c) { return new java.io.File(images, c.name() + ".png"); }
+    java.io.File imageFile(Control c) { return new java.io.File(images, c.id + ".png"); }
 
-    void setImage(Ctl c, android.graphics.Bitmap bitmap) throws java.io.IOException {
+    void setImage(Control c, android.graphics.Bitmap bitmap) throws java.io.IOException {
         images.mkdirs();
-        java.io.File tmp = new java.io.File(images, c.name() + ".png.new");
+        java.io.File tmp = new java.io.File(images, c.id + ".png.new");
         try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
             if (!bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)) throw new java.io.IOException("PNG");
         }
         if (!tmp.renameTo(imageFile(c))) throw new java.io.IOException("rename");
-        image[c.ordinal()] = true;
+        c.image = true;
         imageVersion++;
     }
 
-    void clearImage(Ctl c) {
+    void clearImage(Control c) {
         imageFile(c).delete();
-        image[c.ordinal()] = false;
+        c.image = false;
         imageVersion++;
     }
 
-    // ---- export / import (a .zip: layout.json and the pictures) ---------------------------------------------------------
+    static boolean isControlId(String id) {
+        if (COMBO_ID.matcher(id).matches()) return true;
+        try {
+            return Ctl.valueOf(id) != Ctl.COMBO;
+        } catch (IllegalArgumentException unknown) {
+            return false;
+        }
+    }
 
-    // Everything about the touch controls: what shows, where, how it looks, the combos and their controller buttons
-    org.json.JSONObject toJson() throws org.json.JSONException {
-        org.json.JSONObject o = new org.json.JSONObject();
-        o.put("format", "mhrise-touch-layout").put("version", 1);
+    // layout.json in the exported ZIP. Images stay in their own PNG files.
+    JSONObject toJson() throws JSONException {
+        JSONObject o = new JSONObject();
+        o.put("format", "mhrise-touch-layout").put("version", 2);
         o.put("opacity", opacity).put("size", size).put("slide", slide).put("stickPress", stickPress)
                 .put("cameraSwipe", cameraSwipe).put("swipeSpeed", swipeSpeed).put("touchDeadzone", touchDeadzone);
-        org.json.JSONObject controls = new org.json.JSONObject();
-        for (Ctl c : Ctl.values()) {
-            int k = c.ordinal();
-            org.json.JSONObject e = new org.json.JSONObject();
-            e.put("x", place[k][0]).put("y", place[k][1]).put("scale", place[k][2]).put("shown", shown[k])
-                    .put("shape", shape[k]).put("icon", icon[k]).put("hold", hold[k]).put("alpha", alpha[k])
-                    .put("color", color[k]).put("image", image[k]).put("outline", outline[k]).put("fit", fit[k]);
-            if (label[k] != null) e.put("label", label[k]);
-            if (c.combo())
-                e.put("buttons", combo[c.comboIndex()]).put("pad", comboPad[c.comboIndex()]).put("key", comboKey[c.comboIndex()]);
-            controls.put(c.name(), e);
+        JSONArray groupList = new JSONArray();
+        for (ComboGroup group : groups)
+            groupList.put(new JSONObject().put("name", group.name).put("enabled", group.enabled));
+        o.put("comboGroups", groupList);
+        JSONObject entries = new JSONObject();
+        for (Control c : controls) {
+            JSONObject e = new JSONObject();
+            e.put("x", c.place[0]).put("y", c.place[1]).put("scale", c.place[2]).put("shown", c.shown)
+                    .put("shape", c.shape).put("icon", c.icon).put("hold", c.hold).put("alpha", c.alpha)
+                    .put("color", c.color).put("image", c.image).put("outline", c.outline).put("fit", c.fit);
+            if (c.label != null) e.put("label", c.label);
+            if (c.combo()) {
+                e.put("buttons", c.combo).put("pad", c.comboPad).put("key", c.comboKey)
+                        .put("group", groups.indexOf(c.group)).put("homeX", c.home[0]).put("homeY", c.home[1]);
+            }
+            entries.put(c.id, e);
         }
-        o.put("controls", controls);
-        return o;
+        return o.put("controls", entries);
     }
 
-    // After an import put the pictures in place (or took them away)
     void rescanImages() {
-        for (Ctl c : Ctl.values()) image[c.ordinal()] = imageFile(c).isFile();
+        for (Control c : controls) c.image = imageFile(c).isFile();
         imageVersion++;
     }
 
     java.io.File imagesDir() { return images; }
 
-    // What toJson wrote (another phone's too: places are fractions of the screen). Unknown controls are skipped and
-    // missing ones keep their place; the pictures are put in place by the caller.
-    void fromJson(org.json.JSONObject o) throws org.json.JSONException {
-        if (!"mhrise-touch-layout".equals(o.optString("format"))) throw new org.json.JSONException("not a layout");
+    void fromJson(JSONObject o) throws JSONException {
+        if (!"mhrise-touch-layout".equals(o.optString("format"))) throw new JSONException("not a layout");
+        JSONObject entries = o.getJSONObject("controls");
         opacity = clampInt(o.optInt("opacity", opacity), 20, 100);
         size = clampInt(o.optInt("size", size), 60, 160);
         slide = o.optBoolean("slide", slide);
@@ -336,36 +423,67 @@ final class Controls {
         cameraSwipe = o.optBoolean("cameraSwipe", cameraSwipe);
         swipeSpeed = clampInt(o.optInt("swipeSpeed", swipeSpeed), 25, 300);
         touchDeadzone = clampInt(o.optInt("touchDeadzone", touchDeadzone), 0, 50);
-        org.json.JSONObject controls = o.getJSONObject("controls");
-        for (Ctl c : Ctl.values()) {
-            org.json.JSONObject e = controls.optJSONObject(c.name());
-            if (e == null) continue;
-            int k = c.ordinal();
-            place[k][0] = (float) Math.max(0.02, Math.min(0.98, e.optDouble("x", place[k][0])));
-            place[k][1] = (float) Math.max(0.03, Math.min(0.97, e.optDouble("y", place[k][1])));
-            place[k][2] = (float) Math.max(0.5, Math.min(2.5, e.optDouble("scale", place[k][2])));
-            shown[k] = e.optBoolean("shown", shown[k]);
-            shape[k] = clampInt(e.optInt("shape", 0), 0, SHAPES.length - 1);
-            icon[k] = clampInt(e.optInt("icon", 0), 0, ICONS.length - 1);
-            hold[k] = e.optBoolean("hold", false);
-            alpha[k] = clampInt(e.optInt("alpha", 100), 10, 100);
-            color[k] = clampInt(e.optInt("color", 0), 0, COLORS.length - 1);
-            label[k] = e.has("label") ? e.getString("label") : null;
-            outline[k] = clampInt(e.optInt("outline", 100), 0, 300);
-            fit[k] = e.optBoolean("fit", false);
-            if (c.combo()) {
-                combo[c.comboIndex()] = e.optLong("buttons", 0);
-                comboPad[c.comboIndex()] = e.optLong("pad", 0);
-                comboKey[c.comboIndex()] = e.optInt("key", 0);
+
+        controls.removeIf(Control::combo);
+        groups.subList(1, groups.size()).clear();
+        JSONArray groupList = o.optJSONArray("comboGroups");
+        JSONObject first = groupList == null ? null : groupList.optJSONObject(0);
+        common.enabled = first == null || first.optBoolean("enabled", true);
+        if (groupList != null) {
+            for (int i = 1; i < groupList.length(); i++) {
+                JSONObject e = groupList.optJSONObject(i);
+                groups.add(e == null ? new ComboGroup("Group " + i, false)
+                        : new ComboGroup(e.optString("name", "Group " + i), e.optBoolean("enabled", false)));
             }
         }
+
+        for (Control c : controls) {
+            JSONObject e = entries.optJSONObject(c.id);
+            if (e != null) readAppearance(c, e);
+        }
+        for (Iterator<String> ids = entries.keys(); ids.hasNext();) {
+            String id = ids.next();
+            if (!COMBO_ID.matcher(id).matches()) continue;
+            JSONObject e = entries.optJSONObject(id);
+            if (e == null || e.optLong("buttons", 0) == 0) continue;
+            float[] home = id.length() == 6 ? HOME[Ctl.COMBO.ordinal() + id.charAt(5) - '1']
+                    : new float[] {position(e, "homeX", 0.69f, 0.02f, 0.98f), position(e, "homeY", 0.36f, 0.03f, 0.97f), 1};
+            Control c = new Control(Ctl.COMBO, id, home);
+            c.combo = e.optLong("buttons");
+            c.comboPad = e.optLong("pad", 0);
+            c.comboKey = e.optInt("key", 0);
+            int group = e.optInt("group", 0);
+            c.group = group >= 0 && group < groups.size() ? groups.get(group) : common;
+            readAppearance(c, e);
+            controls.add(c);
+        }
+    }
+
+    private static void readAppearance(Control c, JSONObject e) {
+        c.place[0] = position(e, "x", c.place[0], 0.02f, 0.98f);
+        c.place[1] = position(e, "y", c.place[1], 0.03f, 0.97f);
+        c.place[2] = position(e, "scale", c.place[2], 0.5f, 2.5f);
+        c.shown = e.optBoolean("shown", c.shown);
+        c.shape = clampInt(e.optInt("shape", 0), 0, SHAPES.length - 1);
+        c.icon = clampInt(e.optInt("icon", 0), 0, ICONS.length - 1);
+        c.hold = e.optBoolean("hold", false);
+        c.alpha = clampInt(e.optInt("alpha", 100), 10, 100);
+        c.color = clampInt(e.optInt("color", 0), 0, COLORS.length - 1);
+        c.label = e.isNull("label") ? null : e.optString("label", null);
+        c.outline = clampInt(e.optInt("outline", 100), 0, 300);
+        c.fit = e.optBoolean("fit", false);
+    }
+
+    private static float position(JSONObject o, String key, float fallback, float lo, float hi) {
+        double value = o.optDouble(key, fallback);
+        return Double.isFinite(value) ? (float) Math.max(lo, Math.min(hi, value)) : fallback;
     }
 
     private static int clampInt(int v, int lo, int hi) { return Math.max(lo, Math.min(hi, v)); }
 
     // The console buttons a touch button presses (0: a stick, the d-pad, the menu, or an empty combo)
-    long buttons(Ctl c) {
-        switch (c) {
+    long buttons(Control c) {
+        switch (c.kind) {
             case A: return A;
             case B: return B;
             case X: return X;
@@ -378,75 +496,59 @@ final class Controls {
             case PLUS: return PLUS;
             case L3: return LSTICK;
             case R3: return RSTICK;
-            default: return c.combo() ? combo[c.comboIndex()] : 0;
+            default: return c.combo() && c.enabled() ? c.combo : 0;
         }
     }
 
     // A button that presses something by itself: it can have an icon or a label, tap to hold, a copy (not the sticks,
     // the d-pad or the menu)
-    static boolean isButton(Ctl c) {
-        return c != null && c != Ctl.LSTICK && c != Ctl.RSTICK && c != Ctl.DPAD && c != Ctl.MENU && c != Ctl.MOD;
+    static boolean isButton(Control c) {
+        return c != null && !isStick(c) && c.kind != Ctl.DPAD && c.kind != Ctl.MENU && c.kind != Ctl.MOD;
     }
 
-    static boolean isStick(Ctl c) { return c == Ctl.LSTICK || c == Ctl.RSTICK; }
+    static boolean isStick(Control c) { return c.kind == Ctl.LSTICK || c.kind == Ctl.RSTICK; }
 
-    // Whether its look was changed from the usual drawing (Edit layout: size and opacity aside)
-    boolean styled(Ctl c) {
-        int k = c.ordinal();
-        return shape[k] != 0 || icon[k] != 0 || hold[k] || color[k] != 0 || label[k] != null || image[k] || outline[k] != 100;
+    static boolean styled(Control c) {
+        return c.shape != 0 || c.icon != 0 || c.hold || c.color != 0 || c.label != null || c.image || c.outline != 100;
     }
 
-    // The editor's Delete: an added button goes, with its controller buttons and its look (its place is free for Add)
-    void removeButton(int k) {
-        combo[k] = comboPad[k] = 0;
-        comboKey[k] = 0;
-        int o = Ctl.COMBO1.ordinal() + k;
-        place[o] = HOME[o].clone();
-        shown[o] = true;
-        shape[o] = icon[o] = color[o] = 0;
-        hold[o] = fit[o] = false;
-        alpha[o] = outline[o] = 100;
-        label[o] = null;
-        if (image[o]) clearImage(Ctl.values()[o]);
-    }
-
-    // The first combo with no buttons (-1: all taken)
-    int freeCombo() {
-        for (int i = 0; i < COMBOS; i++)
-            if (combo[i] == 0) return i;
-        return -1;
-    }
-
-    // Los combos del mando para el loader: pares (botones del mando, botones que pulsa), los de dos botones primero
+    // Controller chords with more buttons take precedence; ties follow group order.
     long[] padCombos() {
-        long[] out = new long[COMBOS * 2];
+        long[] out = new long[(controls.size() - Ctl.COMBO.ordinal()) * 2];
         int n = 0;
-        for (int pass = 0; pass < 2; pass++)
-            for (int i = 0; i < COMBOS; i++) {
-                if (comboPad[i] == 0 || combo[i] == 0) continue;
-                boolean two = Long.bitCount(comboPad[i]) > 1;
-                if ((pass == 0) != two) continue;
-                out[n++] = comboPad[i];
-                out[n++] = combo[i];
+        for (boolean two : new boolean[] {true, false}) {
+            for (ComboGroup group : groups) {
+                if (!group.enabled) continue;
+                for (Control c : controls) {
+                    if (c.group != group || !c.enabled() || c.comboPad == 0) continue;
+                    if ((Long.bitCount(c.comboPad) > 1) != two) continue;
+                    out[n++] = c.comboPad;
+                    out[n++] = c.combo;
+                }
             }
-        return java.util.Arrays.copyOf(out, n);
+        }
+        return Arrays.copyOf(out, n);
     }
 
-    // The button mapping for the loader: pairs (keycode, the buttons it presses)
+    // Keys shared across groups resolve to the first enabled group in the list.
     long[] padMapping() {
-        long[] out = new long[(BUTTONS.length + COMBOS) * 2];
+        long[] out = new long[(BUTTONS.length + controls.size() - Ctl.COMBO.ordinal()) * 2];
         int n = 0;
         for (int i = 0; i < BUTTONS.length; i++) {
             if (mapKey[i] == 0) continue;
             out[n++] = mapKey[i];
             out[n++] = BUTTONS[i];
         }
-        for (int i = 0; i < COMBOS; i++) {  // (an added button's or a combo's key: it presses all of its buttons)
-            if (comboKey[i] == 0 || combo[i] == 0) continue;
-            out[n++] = comboKey[i];
-            out[n++] = combo[i];
+        Set<Integer> bound = new HashSet<>();
+        for (ComboGroup group : groups) {
+            if (!group.enabled) continue;
+            for (Control c : controls) {
+                if (c.group != group || !c.enabled() || c.comboKey == 0 || !bound.add(c.comboKey)) continue;
+                out[n++] = c.comboKey;
+                out[n++] = c.combo;
+            }
         }
-        return java.util.Arrays.copyOf(out, n);
+        return Arrays.copyOf(out, n);
     }
 
     // A controller key's name in the menu ("A", "L1", "Start", "D-pad up"…)
