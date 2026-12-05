@@ -318,7 +318,8 @@ static_assert(sizeof(GameClock) == 0x434 + 4 - 0x41c);
 GameClock* game_clock() {
     static const uint8_t* base = nnsdk::host().main_base;
     static const bool known = [] {
-        const bool ok = base && nnsdk::host().main_size > kAppPointer + 8 &&
+        const bool ok = nnsdk::matches_build(nnsdk::kRiseInternational, nnsdk::host().main_build_id) &&
+                        base && nnsdk::host().main_size > kAppPointer + 8 &&
                         *reinterpret_cast<const uint32_t*>(base + kLimiterLoad) == kLimiterLoadCode;
         NVN_LOG("reloj del juego: %s\n", ok ? "MH Rise 16.0.1 (App en main+0x12950348)" : "no es el main conocido: sin tocar MaxFps");
         return ok;
@@ -347,12 +348,17 @@ GameClock* game_clock() {
 // profundidad y el resto de la escena ya son de 1280x720, así que el ratio puede subir hasta llenarla. <datos>/resolution_576,
 // resolution_648 o resolution_720: la escena a 1024x576, 1152x648 o 1280x720 (720p de verdad, sin escalar del juego), y
 // la dinámica baja desde ahí con los mismos pasos. Sin ninguno, 960x540 como el juego.
-constexpr size_t kRendererPointer = 0x12950538;  // via.render.Renderer* (dato de main)
 constexpr size_t kRateField = 0x1a78;
-constexpr size_t kRateSetter = 0x78a0ea0;  // set_ImageQualityRate: adrp/ldr del Renderer y str s0, [x8, #0x1a78]
-constexpr uint32_t kRateSetterCode[3] = {0x90058588, 0xF9429D08, 0xBD1A7900};
-constexpr size_t kRateLoad = 0x7936e20;  // ldr s1, [x8, #0x1a78] en la actualización de RenderOutput
-constexpr uint32_t kRateLoadCode = 0xBD5A7901;
+struct ResolutionAddresses {
+    size_t renderer_pointer, setter, render_output_load;
+    uint32_t setter_code[3];
+};
+// set_ImageQualityRate loads the Renderer and stores to +0x1a78 in both builds.
+constexpr ResolutionAddresses kInternationalResolution{
+    0x12950538, 0x78a0ea0, 0x7936e20, {0x90058588, 0xF9429D08, 0xBD1A7900}};
+constexpr ResolutionAddresses kJapanResolution{
+    0x12a035e0, 0x7928e80, 0x79bf060, {0xF00586C8, 0xF942F108, 0xBD1A7900}};
+constexpr uint32_t kRateLoadCode = 0xBD5A7901;  // ldr s1, [x8, #0x1a78]
 constexpr float kRates[] = {1.0f, 0.93334f, 0.86667f, 0.80001f, 0.73334f};  // un poco por encima: floor no pierde un píxel
 constexpr int kLevels = static_cast<int>(std::size(kRates));
 
@@ -387,18 +393,24 @@ struct DynamicResolution {
 DynamicResolution g_dynres;
 
 volatile float* game_quality_rate() {
-    static const uint8_t* base = nnsdk::host().main_base;
-    static const bool known = [] {
-        const auto* code = reinterpret_cast<const uint32_t*>(base + kRateSetter);
-        const bool ok = base && nnsdk::host().main_size > kRendererPointer + 8 && code[0] == kRateSetterCode[0] &&
-                        code[1] == kRateSetterCode[1] && code[2] == kRateSetterCode[2] &&
-                        *reinterpret_cast<const uint32_t*>(base + kRateLoad) == kRateLoadCode;
-        NVN_LOG("resolución dinámica: %s\n", ok ? "MH Rise 16.0.1 (Renderer en main+0x12950538, ImageQualityRate en +0x1a78)"
-                                                : "no es el main conocido: sin tocar la resolución");
-        return ok;
+    static const auto* slot = []() -> const volatile uint64_t* {
+        const auto& host = nnsdk::host();
+        const auto* build = nnsdk::active_game_build();
+        if (!host.main_base || !build) return nullptr;
+        const auto& addresses = build == &nnsdk::kRiseJapanExperimental ? kJapanResolution : kInternationalResolution;
+        if (host.main_size < addresses.renderer_pointer + sizeof(uint64_t) ||
+            host.main_text_size < addresses.setter + sizeof(addresses.setter_code) ||
+            host.main_text_size < addresses.render_output_load + sizeof(kRateLoadCode) ||
+            memcmp(host.main_base + addresses.setter, addresses.setter_code, sizeof(addresses.setter_code)) != 0 ||
+            *reinterpret_cast<const uint32_t*>(host.main_base + addresses.render_output_load) != kRateLoadCode) {
+            NVN_LOG("resolución dinámica: instrucciones inesperadas en MH Rise %s\n", build->version);
+            return nullptr;
+        }
+        NVN_LOG("resolución dinámica: MH Rise %s (Renderer en main+%#zx)\n", build->version, addresses.renderer_pointer);
+        return reinterpret_cast<const volatile uint64_t*>(host.main_base + addresses.renderer_pointer);
     }();
-    if (!known) return nullptr;
-    const uint64_t renderer = *reinterpret_cast<const volatile uint64_t*>(base + kRendererPointer);
+    if (!slot) return nullptr;
+    const uint64_t renderer = *slot;
     return renderer ? reinterpret_cast<volatile float*>(renderer + kRateField) : nullptr;
 }
 

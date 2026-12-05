@@ -7,8 +7,10 @@ import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -37,12 +39,13 @@ final class DumpScanner {
 
     static final class Result {
         String exefs, romfs;
+        Game game;
         final TreeMap<Integer, String> dlc = new TreeMap<>();  // índice del DLC -> su RomFS
         Problem exefsProblem, romfsProblem;  // por qué no vale lo que se encontró (null: no había nada)
         int unknownDlc;  // RomFS de DLC sin su id de título en el nombre de ninguna carpeta
 
         boolean ready() {
-            return exefs != null && romfs != null;
+            return game != null && exefs != null && romfs != null;
         }
     }
 
@@ -51,12 +54,42 @@ final class DumpScanner {
     private static final int MAX_DEPTH = 8, MAX_DIRS = 50000;
 
     private final Result result = new Result();
+    private final List<Result> exefs = new ArrayList<>();
+    private final List<ContentFolder> romfs = new ArrayList<>(), dlc = new ArrayList<>();
     private int visited;
+
+    private static final class ContentFolder {
+        final File dir;
+        final long titleId;
+
+        ContentFolder(File dir, long titleId) {
+            this.dir = dir;
+            this.titleId = titleId;
+        }
+    }
 
     static Result scan(File root) {
         DumpScanner scanner = new DumpScanner();
         scanner.visit(root, 0, -1);
-        return scanner.result;
+        return scanner.select();
+    }
+
+    private Result select() {
+        for (Result candidate : exefs) {
+            for (ContentFolder folder : romfs) {
+                if (!matchesRomfs(folder, candidate.game)) continue;
+                candidate.romfs = folder.dir.getPath();
+                for (ContentFolder addOn : dlc) addDlc(candidate, addOn);
+                return candidate;
+            }
+        }
+        if (exefs.isEmpty()) return result;
+        Result candidate = exefs.get(0);
+        if (!romfs.isEmpty()) {
+            candidate.romfsProblem = new Problem("Use the matching RomFS for " + candidate.game.version + ".",
+                    "请选择与 " + candidate.game.version + " 配套的 RomFS。");
+        }
+        return candidate;
     }
 
     // ¿Está esta marca (un archivo, o una ruta relativa "carpeta/archivo") en la carpeta? names: lo que hay dentro.
@@ -75,13 +108,18 @@ final class DumpScanner {
         Matcher m = TITLE_ID.matcher(dir.getName());
         if (m.find()) tid = Long.parseLong(m.group(1), 16);
         Set<String> set = new HashSet<>(Arrays.asList(names));
-        if (set.contains("main") && set.contains("main.npdm")) checkExefs(dir);
+        if (set.contains("main") && set.contains("main.npdm")) {
+            Result candidate = new Result();
+            checkExefs(dir, candidate);
+            if (candidate.game != null) exefs.add(candidate);
+            else if (result.exefsProblem == null) result.exefsProblem = candidate.exefsProblem;
+        }
         if (has(dir, set, Game.ROMFS_MARKER)) {  // las RomFS no se recorren: miles de carpetas
-            checkRomfs(dir, set);
+            romfs.add(new ContentFolder(dir, tid));
             return;
         }
         if (has(dir, set, Game.DLC_MARKER)) {
-            addDlc(dir, tid);
+            dlc.add(new ContentFolder(dir, tid));
             return;
         }
         Arrays.sort(names);
@@ -91,8 +129,7 @@ final class DumpScanner {
         }
     }
 
-    private void checkExefs(File dir) {
-        if (result.exefs != null) return;
+    private static void checkExefs(File dir, Result result) {
         byte[] npdm = read(new File(dir, "main.npdm"), 1 << 16), nso = read(new File(dir, "main"), 0x60);
         if (npdm == null || nso == null || npdm.length < 0x80 || nso.length < 0x60) return;
         if (!magic(npdm, 0, "META") || !magic(nso, 0, "NSO0")) {
@@ -102,37 +139,49 @@ final class DumpScanner {
             return;
         }
         int aci = (int) le(npdm, 0x70, 4);
-        if (aci < 0 || aci + 0x18 > npdm.length || !magic(npdm, aci, "ACI0")) return;
+        if (aci < 0 || aci > npdm.length - 0x18 || !magic(npdm, aci, "ACI0")) return;
         StringBuilder build = new StringBuilder();
         for (int k = 0x40; k < 0x54; k++) build.append(String.format("%02x", nso[k] & 0xff));
-        if (le(npdm, aci + 0x10, 8) != Game.APP_ID) {
+        Game game = Game.forProgramId(le(npdm, aci + 0x10, 8));
+        if (game == null) {
             if (result.exefsProblem == null)
                 result.exefsProblem = new Problem("The ExeFS in \"" + dir.getName() + "\" belongs to a different game.",
                         "“" + dir.getName() + "”中的 ExeFS 来自其他游戏。");
-        } else if (!build.toString().equals(Game.BUILD_ID)) {
-            result.exefsProblem = new Problem("Install update " + Game.VERSION + " and extract the ExeFS again.",
-                    "ExeFS 版本不匹配。请应用 " + Game.VERSION + " 更新后重新提取。");
+        } else if (!build.toString().equals(game.buildId)) {
+            result.exefsProblem = new Problem("Install update " + game.version + " and extract the ExeFS again.",
+                    "ExeFS 版本不匹配。请应用 " + game.version + " 更新后重新提取。");
         } else {
+            result.game = game;
             result.exefs = dir.getPath();
             result.exefsProblem = null;
         }
     }
 
-    private void checkRomfs(File dir, Set<String> names) {
-        if (result.romfs != null) return;
-        if (Game.UPDATE_MARKER == null || has(dir, names, Game.UPDATE_MARKER)) {
-            result.romfs = dir.getPath();
-            result.romfsProblem = null;
-        } else {
-            result.romfsProblem = new Problem("The RomFS is missing update " + Game.VERSION + ". Apply the update and extract it again.",
-                    "RomFS 缺少 " + Game.VERSION + " 更新。请应用更新后重新提取。");
+    private static boolean matchesRomfs(ContentFolder folder, Game game) {
+        if (folder.titleId >= 0) {
+            // A merged dump may be named after the base game or the update title.
+            Game named = Game.forProgramId(folder.titleId);
+            if (named == null) named = Game.forProgramId(folder.titleId - 0x800);
+            if (named != null && named != game) return false;
         }
+        File dir = folder.dir;
+        return new File(dir, Game.ROMFS_MARKER).isFile() && new File(dir, game.updateMarker).isFile()
+                && (game != Game.INTERNATIONAL || !new File(dir, Game.JAPAN_EXPERIMENTAL.updateMarker).isFile());
+    }
+
+    private static long nearestTitleId(File folder) {
+        for (File dir = folder; dir != null; dir = dir.getParentFile()) {
+            Matcher m = TITLE_ID.matcher(dir.getName());
+            if (m.find()) return Long.parseLong(m.group(1), 16);
+        }
+        return -1;
     }
 
     // El índice del DLC es su id menos el del juego con 0x1000 sumado (aoc.cpp). Sin id en el nombre vale también una
     // carpeta aoc/<índice>.
-    private void addDlc(File dir, long tid) {
-        long index = tid >= 0 ? tid - Game.APP_ID - 0x1000 : -1;
+    private static void addDlc(Result result, ContentFolder folder) {
+        File dir = folder.dir;
+        long index = folder.titleId >= 0 ? folder.titleId - result.game.appId - 0x1000 : -1;
         File parent = dir.getParentFile();
         if ((index <= 0 || index >= 4096) && parent != null && parent.getName().equals("aoc")) {
             try {
@@ -154,6 +203,7 @@ final class DumpScanner {
             w.write("# Written by the app's start screen: where each part of the game files is.\n");
             w.write("exefs=" + r.exefs + "\n");
             w.write("romfs=" + r.romfs + "\n");
+            w.write("build=" + r.game.buildId + "\n");
             for (Map.Entry<Integer, String> e : r.dlc.entrySet()) w.write("aoc " + e.getKey() + "=" + e.getValue() + "\n");
         }
         if (!tmp.renameTo(new File(data, "rutas.txt"))) throw new IOException("cannot write rutas.txt in " + data);
@@ -162,6 +212,7 @@ final class DumpScanner {
     // Lo que apuntó la última vez, si sigue en su sitio (null: hay que volver a buscar).
     static Result load(File data) {
         Result r = new Result();
+        String build = Game.INTERNATIONAL.buildId;  // rutas.txt from before version detection
         try (BufferedReader in = new BufferedReader(new FileReader(new File(data, "rutas.txt")))) {
             for (String line; (line = in.readLine()) != null; ) {
                 int eq = line.indexOf('=');
@@ -169,14 +220,17 @@ final class DumpScanner {
                 String key = line.substring(0, eq), value = line.substring(eq + 1);
                 if (key.equals("exefs")) r.exefs = value;
                 else if (key.equals("romfs")) r.romfs = value;
+                else if (key.equals("build")) build = value;
                 else if (key.startsWith("aoc ")) r.dlc.put(Integer.parseInt(key.substring(4)), value);
             }
         } catch (IOException | NumberFormatException e) {
             return null;
         }
-        String romfsCheck = Game.UPDATE_MARKER != null ? Game.UPDATE_MARKER : Game.ROMFS_MARKER;
-        boolean present = r.ready() && new File(r.exefs, "main").isFile() && new File(r.romfs, romfsCheck).isFile();
-        return present ? r : null;
+        if (r.exefs == null || r.romfs == null) return null;
+        checkExefs(new File(r.exefs), r);
+        if (r.game == null || !r.game.buildId.equals(build)) return null;
+        File dir = new File(r.romfs);
+        return matchesRomfs(new ContentFolder(dir, nearestTitleId(dir)), r.game) ? r : null;
     }
 
     private static byte[] read(File file, int max) {
@@ -204,6 +258,7 @@ final class DumpScanner {
 
     public static void main(String[] args) {
         Result r = scan(new File(args[0]));
+        if (r.game != null) System.out.println("version: " + r.game.version);
         System.out.println("exefs: " + r.exefs + (r.exefsProblem != null ? " — " + r.exefsProblem.text(false) : ""));
         System.out.println("romfs: " + r.romfs + (r.romfsProblem != null ? " — " + r.romfsProblem.text(false) : ""));
         System.out.println("dlc: " + r.dlc.size() + (r.dlc.isEmpty() ? "" : " (" + r.dlc.firstKey() + ".." + r.dlc.lastKey() + ")")

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "nnsdk/rutas.h"
+#include "nnsdk/runtime.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/types.h"
@@ -85,8 +86,7 @@ constexpr Result kPathNotFound{0x202}, kPathAlreadyExists{0x402}, kDirectoryNotE
 constexpr int kOpenWrite = 2, kOpenAppend = 4;
 constexpr int kDirOpenDirs = 1, kDirOpenFiles = 2;
 constexpr int kWriteFlush = 1;
-// MH Rise (0100B04011742000) y el tamaño de su partida según su control.nacp: 400 MB + 8 MB de journal.
-constexpr uint64_t kProgramId = 0x0100B04011742000;
+// MH Rise: 400 MB + 8 MB de journal según su control.nacp.
 constexpr int64_t kSaveSize = 0x19000000, kSaveJournalSize = 0x800000;
 
 struct Mount {
@@ -278,7 +278,8 @@ bool IsSaveDataExisting(const account::Uid&) {
 }
 // MH Rise busca también las partidas de otros juegos suyos (bonificaciones): aquí no hay ninguna.
 bool IsSaveDataExisting(ApplicationId app, const account::Uid& uid) {
-    return app.value == kProgramId && IsSaveDataExisting(uid);
+    const nnsdk::GameBuild* game = nnsdk::active_game_build();
+    return game && app.value == game->program_id && IsSaveDataExisting(uid);
 }
 Result MountSaveData(const char* name, const account::Uid& uid) {
     EnsureSaveData(uid);
@@ -286,7 +287,7 @@ Result MountSaveData(const char* name, const account::Uid& uid) {
     return ResultSuccess;
 }
 Result MountSaveDataReadOnly(const char* name, ApplicationId app, const account::Uid& uid) {
-    if (app.value != kProgramId || !IsSaveDataExisting(uid)) return kTargetNotFound;
+    if (!IsSaveDataExisting(app, uid)) return kTargetNotFound;
     mount(name, data_dir() + "/save", true);
     return ResultSuccess;
 }

@@ -52,10 +52,14 @@ The log (`log.txt` in the data folder) says what the port picked for your phone.
 
 ## What you need
 
-- **The game files of version 16.0.1**, already extracted on your own console, as plain folders:
-  - **ExeFS** — the folder with `main`, `main.npdm`, `sdk`, … of the game *with update 16.0.1 applied*
-    (the app checks the build ID of `main`: `55d50ca1805e9c5bba508d601add852f255a32ba`).
-  - **RomFS** — the game's RomFS with the same update applied.
+- **The game files**, already extracted on your own console, as plain folders:
+  - International release **16.0.1** (program ID `0100B04011742000`, main build ID
+    `55d50ca1805e9c5bba508d601add852f255a32ba`).
+  - Japanese release **16.0.2** (experimental, program ID `0100559011740000`, main build ID
+    `d2fd97779381fb9a836c674192d0133adbf4acac`).
+  - **ExeFS** and **RomFS** with the corresponding region and update applied.
+  - Use a separate data folder for each edition. Dynamic resolution works with the Japanese build.
+    The game clock, selected render tweaks and Lua player hooks that require the international build are disabled.
 - **DLC (optional, e.g. Sunbreak):** the RomFS of each DLC you own, each in its own folder. Keep the DLC title ID in the
   folder name as your extraction tool named it (for example `... (0100B04011743001) ...`): that is how the app tells the DLC
   apart. Folders named `aoc/<index>` also work.

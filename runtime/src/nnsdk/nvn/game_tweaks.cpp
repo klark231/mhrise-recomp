@@ -82,6 +82,7 @@ constexpr size_t kOcclusionGot = 0x12674d08;
 
 const uint8_t* known_main() {
     static const uint8_t* base = [] () -> const uint8_t* {
+        if (!nnsdk::matches_build(nnsdk::kRiseInternational, nnsdk::host().main_build_id)) return nullptr;
         const uint8_t* b = nnsdk::host().main_base;
         if (!b || nnsdk::host().main_size <= kShadowPointer + 8) return nullptr;
         for (const Check& c : kChecks) {

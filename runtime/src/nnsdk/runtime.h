@@ -2,10 +2,15 @@
 // Servicios internos de libnnsdk.so compartidos entre módulos (os, libc…).
 
 #include "nnsdk/host.h"
+#include "nnsdk/game_build.h"
 
 namespace nnsdk {
 
 const NnsdkHost& host();
+
+inline const GameBuild* active_game_build() {
+    return game_build_for_id(host().main_build_id);
+}
 
 // Cada hilo nuevo del juego avisa al loader (pila alternativa para el crash handler).
 void on_thread_start();
