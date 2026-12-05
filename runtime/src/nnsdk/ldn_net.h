@@ -17,8 +17,10 @@ constexpr size_t kDeliverHeader = 10;
 bool active();
 // This console's address in the network (host byte order), 0 outside one
 uint32_t own_address();
-// An address that belongs to the network (its subnet, or 255.255.255.255), host byte order
+// An address that uses the Recomp tunnel, in host byte order.
 bool in_network(uint32_t address);
+// A destination on the active Switch LAN. Maps a limited broadcast to the LAN subnet.
+bool lan_destination(uint32_t& address);
 // The loopback port deliveries come from (0: none yet)
 uint16_t helper_port();
 // A datagram from one of the game's sockets (its local port) to an address in the network

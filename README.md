@@ -223,6 +223,23 @@ with adb); changing that setting in the menu moves it into the ini.
 
 ## Multiplayer (Local Play over the internet)
 
+### Local Play with a Switch
+
+Enable **Multiplayer → Switch LAN (ldn_mitm)** and restart the Android app. Put the phone and a Switch
+running [ldn_mitm](https://github.com/spacemeowx2/ldn_mitm) on the same LAN using the same game region and
+update version. Choose **Local Play** in the game to create or search for a hub. This mode uses UDP/TCP
+port 11452 for discovery and joining, then sends game traffic over the LAN. Turning the setting off and
+restarting brings back Recomp hub matchmaking.
+
+Enable **Multiplayer / LAN diagnostics** and restart the app when investigating connectivity problems. The
+optional diagnostic log records timestamped Wi-Fi changes, room transitions, socket errors and traffic counters
+in `lan-diagnostics.log` in the data folder. It is disabled by default and rotates at 512 KiB.
+
+The LAN implementation uses the ldn_mitm protocol and was informed by the LAN HLE in
+[nx2Arm / nx2androidX](https://github.com/zFitness/nx2androidX) (GPL-3.0-or-later).
+
+### Recomp multiplayer
+
 The game's **Local Play** works over the internet through hub servers (`meoli.viewdns.net` by default, port 39510; the
 MHGU hub servers aren't used, at their owners' request). Create a hub
 in Local Play and it's listed there; search for hubs and the ones listed show up. Nobody needs to forward a port: the
