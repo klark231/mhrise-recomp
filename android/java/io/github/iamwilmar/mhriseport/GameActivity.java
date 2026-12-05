@@ -397,7 +397,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         controls.save();
         applyPad();
         pad.setGameFps(gameFps());
-        pad.invalidate();
+        pad.configurationChanged();
         showCapture();
         pad.setModsAvailable(luaScripts());
         applyTurbo(true);
@@ -482,6 +482,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     public void buttonRemoved() {
         controls.save();
         applyPad();  // (its controller buttons go with it)
+        pad.configurationChanged();
     }
 
     // Lua scripts the MOD UI can show: an enabled mod with REFramework scripts, or the Object Explorer. The MOD control
@@ -503,10 +504,10 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     private static final int PICK_IMAGE = 41, EXPORT_LAYOUT = 42, IMPORT_LAYOUT = 43, IMPORT_MOD = 44, IMPORT_CHEATS = 45, IMPORT_DRIVER = 46, IMPORT_DLL = 47;
     private static final int SAVE_ZIP = 48, SAVE_FOLDER = 49, CONVERT_ZIP = 50, CONVERT_FOLDER = 51, SAVE_OUT = 52, LEARN_ZIP = 53, LEARN_FOLDER = 54;
-    private Controls.Ctl imageFor;      // the control a picked image goes to
+    private Controls.Control imageFor;      // the control a picked image goes to
     private Runnable afterPick;         // the menu or the editor's dialog, shown again
 
-    void pickImage(Controls.Ctl c, Runnable after) {
+    void pickImage(Controls.Control c, Runnable after) {
         imageFor = c;
         afterPick = after;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*");
@@ -780,12 +781,12 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     }
 
     @Override
-    public void editControl(Controls.Ctl c) {
+    public void editControl(Controls.Control c) {
         new SettingsMenu(this, controls).editControl(c);
     }
 
     @Override
-    public void addButton(int k) {
-        new SettingsMenu(this, controls).editCombo(k);
+    public void addButton(Controls.Control c) {
+        new SettingsMenu(this, controls).editCombo(c);
     }
 }

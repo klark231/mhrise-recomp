@@ -121,11 +121,12 @@ may stutter while its shaders are translated and compiled; they are cached for t
     both are combos, so a controller button can fire them too. *Grid* shows a grid and snaps what you drag to it.
   - *Export layout* / *Import layout:* the whole touch layout in a `.zip` (`layout.json` and the pictures), to keep or
     to share; places are fractions of the screen, so it fits another phone.
-  - *Combos:* up to eight. Each presses several buttons at once (A+X, say, or a stick direction: LS↑ holds the left
-    stick all the way up), from its own button on the screen and, if you
-    choose one, from a controller button or a pair of them (L3, −+R…). One of a single button is called *Button n* and
-    looks like that button; one of several, *Combo n*. Under *Controller → Added buttons and combos* each can also get
-    any key of a controller or a keyboard.
+  - *Combos:* create named groups for weapons or shared actions, then enable or disable each group in Settings.
+    Add custom buttons for single or simultaneous inputs. Choose each button's name, outputs, group and touch
+    trigger in the combo editor. A Sprint button (R) or Aim button (ZL) can stay held after a completed tap.
+    Tap it again to release it. Opening settings, leaving the activity or disabling its group releases held
+    touch actions. Controller chords and mapped keys follow the enabled groups. Existing combos are migrated
+    into the General group. Layout export includes all groups and their button settings.
   - *Controller:* the sticks' dead zone, how far an analog trigger travels before it is ZL / ZR, and where the right stick
     is read from. *By controller* picks Z/RZ or RX/RY from the axes each pad says it has, with triggers on LTRIGGER /
     RTRIGGER, BRAKE / GAS or Z/RZ, so Xbox, DualSense and generic pads all work. The log says what it chose for each pad.

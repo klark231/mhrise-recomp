@@ -12,6 +12,12 @@ import android.view.Choreographer;
 import android.view.MotionEvent;
 import android.view.View;
 
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+import io.github.iamwilmar.mhriseport.Controls.Control;
 import io.github.iamwilmar.mhriseport.Controls.Ctl;
 
 // Los controles táctiles, en una ventana transparente encima del juego (GameActivity): la disposición tradicional de un
@@ -34,9 +40,9 @@ final class TouchPad extends View {
         // way than Done, or the app being closed, would lose it otherwise)
         void layoutChanged();
         // The editor's Edit: a button's size, shape, icon and tap to hold (and a combo's buttons)
-        void editControl(Ctl c);
-        // The editor's Add: a new button (combo k, already placed in the middle); its buttons are chosen first
-        void addButton(int k);
+        void editControl(Control c);
+        // The editor's Add: choose the buttons before adding the control to the layout.
+        void addButton(Control c);
         // The MOD control: the MOD UI opens or closes
         void toggleModUi();
         // The editor's Delete took an added button away (its controller buttons too)
@@ -54,10 +60,13 @@ final class TouchPad extends View {
 
     private final Controls cfg;
     private final Host host;
-    private static final Ctl[] CONTROLS = Ctl.values();
     private final boolean animateControls;
-    private final Appearance[] artwork = new Appearance[CONTROLS.length];
-    private long dirtyGlyphs = -1L;
+    private final Map<Control, Appearance> artwork = new HashMap<>();
+    private boolean layoutDirty = true;
+
+    private Appearance appearance(Control c) {
+        return artwork.computeIfAbsent(c, unused -> new Appearance());
+    }
     private final Rect damage = new Rect();
     // A moving stick redraws the controls at the game's own frame rate (30, or 60 with the 60 fps switch: setGameFps),
     // not at every touch event or vsync. Redrawn at the screen's 90-144 Hz, the overlay kept the GPU (or, drawn by the
@@ -77,6 +86,10 @@ final class TouchPad extends View {
         int dirs;
         float x, y;
         RenderNode node;
+        boolean dirty = true;
+        int imageVersion = -1;
+        android.graphics.Bitmap bitmap;
+        Outline outline;
 
         boolean set(boolean down, boolean held, boolean click, int dirs, float x, float y) {
             if (this.down == down && this.held == held && this.click == click && this.dirs == dirs
@@ -93,22 +106,15 @@ final class TouchPad extends View {
     private final Glyphs glyphs = new Glyphs();
     private final Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG), barText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
-    // The player's pictures for the controls (Controls.image), loaded once per imageVersion
-    private final android.graphics.Bitmap[] bitmaps = new android.graphics.Bitmap[Ctl.values().length];
-    private int bitmapsVersion = -1;
-
-    private android.graphics.Bitmap bitmap(Ctl c) {
-        if (bitmapsVersion != cfg.imageVersion) {
-            java.util.Arrays.fill(bitmaps, null);
-            java.util.Arrays.fill(shapes, null);
-            for (Ctl x : Ctl.values())
-                if (cfg.image[x.ordinal()]) {
-                    bitmaps[x.ordinal()] = android.graphics.BitmapFactory.decodeFile(cfg.imageFile(x).getPath());
-                    if (bitmaps[x.ordinal()] != null) shapes[x.ordinal()] = Outline.of(bitmaps[x.ordinal()]);
-                }
-            bitmapsVersion = cfg.imageVersion;
+    // Load pictures the first time their controls are used.
+    private android.graphics.Bitmap bitmap(Control c) {
+        Appearance state = appearance(c);
+        if (state.imageVersion != cfg.imageVersion) {
+            state.bitmap = android.graphics.BitmapFactory.decodeFile(cfg.imageFile(c).getPath());
+            state.outline = state.bitmap == null ? null : Outline.of(state.bitmap);
+            state.imageVersion = cfg.imageVersion;
         }
-        return bitmaps[c.ordinal()];
+        return state.bitmap;
     }
 
     // A picture's own shape, for touches: in each row, the first and the last pixel that isn't (nearly) see-through.
@@ -141,14 +147,13 @@ final class TouchPad extends View {
             return o;
         }
     }
-    private final Outline[] shapes = new Outline[Ctl.values().length];
 
     // For a picture in its own shape: the touch inside it (true), outside (false), or no shape to go by (null)
-    private Boolean insidePicture(Ctl c, float x, float y) {
+    private Boolean insidePicture(Control c, float x, float y) {
         // (a stick's picture is its knob, which moves: the stick is touched on its base, as always)
-        if (!cfg.image[c.ordinal()] || !cfg.fit[c.ordinal()] || Controls.isStick(c)) return null;
+        if (!c.image || !c.fit || Controls.isStick(c)) return null;
         android.graphics.Bitmap b = bitmap(c);
-        Outline o = shapes[c.ordinal()];
+        Outline o = appearance(c).outline;
         if (b == null || o == null || !o.usable) return null;
         glyphs.fitted(b, cx(c), cy(c), radius(c));
         RectF box = glyphs.fittedBox();
@@ -169,7 +174,7 @@ final class TouchPad extends View {
     private static final int MAX_FINGERS = 10;
     private static final class Finger {
         int id = -1;
-        Ctl ctl;          // null: no es de ningún control (va al HUD, si es el primero)
+        Control ctl;          // null: no es de ningún control (va al HUD, si es el primero)
         boolean hud, modWindow;
         float x0, y0, x, y;
         long down;
@@ -190,14 +195,14 @@ final class TouchPad extends View {
     };
     private final Finger[] fingers = new Finger[MAX_FINGERS];
     private long pulse;  // L3 / R3 de un toque corto en un stick, unos instantes
-    private final boolean[] latched = new boolean[Ctl.values().length];  // tap to hold: pressed until tapped again
+    private final Set<Control> latched = new HashSet<>();  // tap to hold: pressed until tapped again
     private float lx, ly, rx, ry;
     private int sticksOn;
     private long lastButtons = -1;
     private int lastSticks = -1;
 
     boolean editing;
-    private Ctl selected;
+    private Control selected;
 
     TouchPad(Context context, Controls cfg, Host host) {
         this(context, cfg, host, !(context instanceof GameActivity &&
@@ -209,7 +214,6 @@ final class TouchPad extends View {
         this.cfg = cfg;
         this.host = host;
         this.animateControls = animateControls;
-        for (int k = 0; k < artwork.length; ++k) artwork[k] = new Appearance();
         for (int i = 0; i < MAX_FINGERS; i++) fingers[i] = new Finger();
         barText.setTextAlign(Paint.Align.CENTER);
         barText.setColor(Glyphs.CREAM);
@@ -218,14 +222,14 @@ final class TouchPad extends View {
     // ---- dónde y cómo de grande es cada control ---------------------------------------------------------------------
 
     private float unit() { return getHeight() * cfg.size / 100f; }
-    private float cx(Ctl c) { return cfg.place[c.ordinal()][0] * getWidth(); }
-    private float cy(Ctl c) { return cfg.place[c.ordinal()][1] * getHeight(); }
-    private float scale(Ctl c) { return cfg.place[c.ordinal()][2]; }
+    private float cx(Control c) { return c.place[0] * getWidth(); }
+    private float cy(Control c) { return c.place[1] * getHeight(); }
+    private float scale(Control c) { return c.place[2]; }
 
     // El radio de un control (el de la mitad de su ancho para L, R, ZL y ZR)
-    private float radius(Ctl c) {
+    private float radius(Control c) {
         float u = unit() * scale(c);
-        switch (c) {
+        switch (c.kind) {
             case LSTICK: case RSTICK: return 0.15f * u;
             case DPAD: return 0.13f * u;
             case L: case R: return 0.075f * u;
@@ -236,27 +240,27 @@ final class TouchPad extends View {
         }
     }
 
-    private boolean active(Ctl c) {
-        if (c == Ctl.MENU) return true;  // (siempre: es la forma de volver a encender los demás)
+    private boolean active(Control c) {
+        if (c.kind == Ctl.MENU) return true;  // (siempre: es la forma de volver a encender los demás)
         if (!cfg.touchOn) return false;
-        if (c == Ctl.MOD && !modsAvailable) return false;
-        if (c.combo() && cfg.combo[c.comboIndex()] == 0) return false;
-        return cfg.shown[c.ordinal()] || editing;
+        if (c.kind == Ctl.MOD && !modsAvailable) return false;
+        if (!c.enabled()) return false;
+        return c.shown || editing;
     }
 
     // El control bajo un punto: el más cercano a su centro entre los que lo tienen dentro (un poco más grandes de lo
     // que se ven, que un pulgar no es fino); null si ninguno
-    private Ctl hit(float x, float y) {
-        Ctl best = null;
+    private Control hit(float x, float y) {
+        Control best = null;
         float bestD = Float.MAX_VALUE;
-        for (Ctl c : Ctl.values()) {
-            if (!active(c) || (!editing && !cfg.shown[c.ordinal()])) continue;
+        for (Control c : cfg.controls) {
+            if (!active(c) || (!editing && !c.shown)) continue;
             float r = radius(c), dx = x - cx(c), dy = y - cy(c);
-            final int shape = cfg.shape[c.ordinal()];
-            final boolean pill = (c == Ctl.L || c == Ctl.R) && shape == 0;
-            float reach = c == Ctl.LSTICK || c == Ctl.RSTICK ? r * 1.35f : pill ? r * 1.15f : r * 1.25f;
+            final int shape = c.shape;
+            final boolean pill = (c.kind == Ctl.L || c.kind == Ctl.R) && shape == 0;
+            float reach = c.kind == Ctl.LSTICK || c.kind == Ctl.RSTICK ? r * 1.35f : pill ? r * 1.15f : r * 1.25f;
             if (pill) dy *= 2.0f;  // (una pastilla: más ancha que alta)
-            float d = shape >= 2 && c != Ctl.DPAD ? Math.max(Math.abs(dx), Math.abs(dy))  // (a square)
+            float d = shape >= 2 && c.kind != Ctl.DPAD ? Math.max(Math.abs(dx), Math.abs(dy))  // (a square)
                                                          : (float) Math.hypot(dx, dy);
             Boolean picture = insidePicture(c, x, y);
             if (picture != null) {
@@ -271,8 +275,8 @@ final class TouchPad extends View {
         return best;
     }
 
-    private static boolean isButton(Ctl c) {
-        return c != null && c != Ctl.LSTICK && c != Ctl.RSTICK && c != Ctl.MENU && c != Ctl.MOD;
+    private static boolean isButton(Control c) {
+        return c != null && c.kind != Ctl.LSTICK && c.kind != Ctl.RSTICK && c.kind != Ctl.MENU && c.kind != Ctl.MOD;
     }
 
     // ---- los dedos ----------------------------------------------------------------------------------------------------
@@ -349,7 +353,7 @@ final class TouchPad extends View {
                     if (Math.hypot(f.x - f.x0, f.y - f.y0) > getHeight() * 0.025f) f.moved = true;
                     if (editing) {
                         if (f.ctl != null) {
-                            float[] p = cfg.place[f.ctl.ordinal()];
+                            float[] p = f.ctl.place;
                             float px = f.x + f.dx, py = f.y + f.dy;
                             if (cfg.grid) {  // (the center on the grid's nearest crossing)
                                 float g = gridStep();
@@ -393,7 +397,7 @@ final class TouchPad extends View {
                         host.touchPoint(all ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP, e.getX(i), e.getY(i), timeNs,
                                 getWidth(), getHeight());
                     } else if (!editing && f.ctl != null) {
-                        release(f, !all);
+                        release(f, !all, e.getX(i), e.getY(i));
                     }
                     if (f.camera) {
                         removeCallbacks(cameraStop);
@@ -430,23 +434,23 @@ final class TouchPad extends View {
     }
 
     private void press(Finger f, boolean first) {
-        Ctl c = f.ctl;
-        if (c == Ctl.LSTICK || c == Ctl.RSTICK) {
+        Control c = f.ctl;
+        if (c.kind == Ctl.LSTICK || c.kind == Ctl.RSTICK) {
             stickTo(f);
             return;
         }
-        if (c == Ctl.DPAD) {
+        if (c.kind == Ctl.DPAD) {
             int was = f.dirs;
             f.dirs = dpadDirs(f);
             f.mask = dirMask(f.dirs);
             if (f.dirs != 0 && f.dirs != was) host.tick();
             return;
         }
-        if (c == Ctl.MENU || c == Ctl.MOD) return;  // (al soltarlo)
-        if (cfg.hold[c.ordinal()]) {  // (tap to hold: each new touch flips it; the finger itself presses nothing)
+        if (c.kind == Ctl.MENU || c.kind == Ctl.MOD) return;  // (al soltarlo)
+        if (c.hold) {
             f.mask = 0;
-            if (first) {
-                latched[c.ordinal()] = !latched[c.ordinal()];
+            if (first && !c.combo()) {
+                if (!latched.add(c)) latched.remove(c);
                 host.tick();
             }
             return;
@@ -456,39 +460,41 @@ final class TouchPad extends View {
     }
 
     private void move(Finger f) {
-        Ctl c = f.ctl;
-        if (c == Ctl.LSTICK || c == Ctl.RSTICK) {
+        Control c = f.ctl;
+        if (c.kind == Ctl.LSTICK || c.kind == Ctl.RSTICK) {
             stickTo(f);
             return;
         }
-        if (c == Ctl.DPAD) {
-            Ctl under = cfg.slide ? hit(f.x, f.y) : Ctl.DPAD;
-            if (under == Ctl.DPAD || under == null || !isButton(under)) {
-                press(f, false);
-                return;
-            }
-        }
-        if (!cfg.slide) return;
-        Ctl under = hit(f.x, f.y);
-        if (under != null && under != c && isButton(under)) {  // (al pasar a otro botón: suelta este y pulsa aquel)
+        // A lock action needs its own tap. A finger sliding between buttons must not toggle it.
+        if (c.combo() && c.hold) return;
+        Control under = cfg.slide ? hit(f.x, f.y) : null;
+        if (under != null && under.combo() && under.hold) under = null;
+        if (under != c && isButton(under)) {
             f.ctl = under;
             f.dirs = 0;
             press(f, true);
+        } else if (c.kind == Ctl.DPAD) {
+            press(f, false);
         }
     }
 
-    private void release(Finger f, boolean lifted) {
-        Ctl c = f.ctl;
-        if (c == Ctl.MENU && lifted && !f.moved) host.openMenu();
-        if (c == Ctl.MOD && lifted && !f.moved) {
+    private void release(Finger f, boolean lifted, float x, float y) {
+        Control c = f.ctl;
+        if (lifted && !f.moved && c.combo() && c.hold && hit(x, y) == c) {
+            if (!latched.add(c)) latched.remove(c);
+            if (!animateControls) invalidate();
+            host.tick();
+        }
+        if (c.kind == Ctl.MENU && lifted && !f.moved) host.openMenu();
+        if (c.kind == Ctl.MOD && lifted && !f.moved) {
             host.tick();
             host.toggleModUi();
         }
-        if ((c == Ctl.LSTICK || c == Ctl.RSTICK) && lifted && cfg.stickPress) {
+        if ((c.kind == Ctl.LSTICK || c.kind == Ctl.RSTICK) && lifted && cfg.stickPress) {
             // un toque corto sin mover el stick: L3 / R3
             long held = SystemClock.uptimeMillis() - f.down;
             if (held < 250 && Math.hypot(f.x - f.x0, f.y - f.y0) < radius(c) * 0.18f) {
-                final long bit = c == Ctl.LSTICK ? Controls.LSTICK : Controls.RSTICK;
+                final long bit = c.kind == Ctl.LSTICK ? Controls.LSTICK : Controls.RSTICK;
                 pulse |= bit;
                 host.tick();
                 postDelayed(() -> {
@@ -497,15 +503,15 @@ final class TouchPad extends View {
                 }, 90);
             }
         }
-        if (c == Ctl.LSTICK) lx = ly = 0;
-        if (c == Ctl.RSTICK) rx = ry = 0;
+        if (c.kind == Ctl.LSTICK) lx = ly = 0;
+        if (c.kind == Ctl.RSTICK) rx = ry = 0;
         f.mask = 0;
         f.dirs = 0;
     }
 
     // El stick sigue al dedo desde su centro; fuera del aro, al tope en esa dirección. La zona muerta del menú, radial.
     private void stickTo(Finger f) {
-        Ctl c = f.ctl;
+        Control c = f.ctl;
         float r = radius(c) * 0.8f;
         float x = (f.x - cx(c)) / r, y = (f.y - cy(c)) / r;
         float m = (float) Math.hypot(x, y);
@@ -522,7 +528,7 @@ final class TouchPad extends View {
             x *= k;
             y *= k;
         }
-        if (c == Ctl.LSTICK) {
+        if (c.kind == Ctl.LSTICK) {
             lx = x;
             ly = y;
         } else {
@@ -533,8 +539,8 @@ final class TouchPad extends View {
 
     // La cruceta en ocho sectores: arriba, abajo, izquierda, derecha y las diagonales (dos brazos a la vez)
     private int dpadDirs(Finger f) {
-        float dx = f.x - cx(Ctl.DPAD), dy = f.y - cy(Ctl.DPAD);
-        if (Math.hypot(dx, dy) < radius(Ctl.DPAD) * 0.22f) return 0;
+        float dx = f.x - cx(cfg.control(Ctl.DPAD)), dy = f.y - cy(cfg.control(Ctl.DPAD));
+        if (Math.hypot(dx, dy) < radius(cfg.control(Ctl.DPAD)) * 0.22f) return 0;
         double a = Math.toDegrees(Math.atan2(dy, dx));  // 0 a la derecha, 90 abajo
         int sector = (int) Math.floor(((a + 360 + 22.5) % 360) / 45);
         switch (sector) {
@@ -565,14 +571,14 @@ final class TouchPad extends View {
     private void update(boolean moving) {
         long buttons = pulse;
         if (!editing)
-            for (Ctl c : Ctl.values())
-                if (latched[c.ordinal()] && cfg.hold[c.ordinal()] && active(c)) buttons |= cfg.buttons(c);
+            for (Control c : latched)
+                if (c.hold && active(c)) buttons |= cfg.buttons(c);
         int on = 0;
         for (Finger f : fingers) {
             if (f.id < 0 || f.ctl == null || editing) continue;
             buttons |= f.mask;
-            if (f.ctl == Ctl.LSTICK) on |= 1;
-            if (f.ctl == Ctl.RSTICK) on |= 2;
+            if (f.ctl.kind == Ctl.LSTICK) on |= 1;
+            if (f.ctl.kind == Ctl.RSTICK) on |= 2;
         }
         for (Finger f : fingers)
             if (f.id >= 0 && f.camera && !editing) on |= 2;
@@ -613,23 +619,25 @@ final class TouchPad extends View {
         boolean changed = false;
         if (changedArea != null) changedArea.setEmpty();
         boolean live = animateControls && !editing;
-        for (Ctl ctl : CONTROLS) {
+        for (Control ctl : cfg.controls) {
             if (!active(ctl)) continue;
-            int k = ctl.ordinal();
-            boolean left = ctl == Ctl.LSTICK, right = ctl == Ctl.RSTICK;
-            long clickBit = left || ctl == Ctl.L3 ? Controls.LSTICK : right || ctl == Ctl.R3 ? Controls.RSTICK : 0;
-            boolean down = live && !left && !right && ctl != Ctl.DPAD &&
-                    (pressed(ctl) || (latched[k] && cfg.hold[k]));
+            Appearance state = appearance(ctl);
+            boolean left = ctl.kind == Ctl.LSTICK, right = ctl.kind == Ctl.RSTICK;
+            long clickBit = left || ctl.kind == Ctl.L3 ? Controls.LSTICK : right || ctl.kind == Ctl.R3 ? Controls.RSTICK : 0;
+            boolean lockAction = ctl.combo() && ctl.hold;
+            boolean down = lockAction ? !editing && latched.contains(ctl)
+                    : live && !left && !right && ctl.kind != Ctl.DPAD &&
+                            (pressed(ctl) || (latched.contains(ctl) && ctl.hold));
             boolean held = live && ((left && (sticksOn & 1) != 0) || (right && (sticksOn & 2) != 0));
-            int dirs = live && ctl == Ctl.DPAD ? dpadHeld() : 0;
+            int dirs = live && ctl.kind == Ctl.DPAD ? dpadHeld() : 0;
             float x = live && left ? lx : live && right ? rx : 0;
             float y = live && left ? ly : live && right ? ry : 0;
-            if (artwork[k].set(down, held, live && (pulse & clickBit) != 0, dirs, x, y)) {
-                dirtyGlyphs |= 1L << k;
+            if (state.set(down, held, live && (pulse & clickBit) != 0, dirs, x, y)) {
+                state.dirty = true;
                 changed = true;
                 if (changedArea != null) {
                     // Custom text and combo names can extend past the button plate.
-                    if (cfg.label[k] != null || ctl.combo()) changedArea.set(0, 0, getWidth(), getHeight());
+                    if (ctl.label != null || ctl.combo()) changedArea.set(0, 0, getWidth(), getHeight());
                     else {
                         // Includes the stick knob at full travel, its widest outline and antialiasing.
                         float extent = 1.25f * radius(ctl) + 2;
@@ -643,26 +651,27 @@ final class TouchPad extends View {
     }
 
     @Override public void invalidate() {
-        dirtyGlyphs = -1L;
+        layoutDirty = true;
         super.invalidate();
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
         super.onSizeChanged(w, h, oldW, oldH);
-        dirtyGlyphs = -1L;
+        layoutDirty = true;
     }
 
     @Override protected void onDetachedFromWindow() {
         Choreographer.getInstance().removeFrameCallback(animationFrame);
         animationFramePending = false;
         nextAnimationFrame = 0;
-        for (Appearance a : artwork) if (a.node != null) a.node.discardDisplayList();
-        dirtyGlyphs = -1L;
+        for (Appearance a : artwork.values()) if (a.node != null) a.node.discardDisplayList();
+        layoutDirty = true;
         super.onDetachedFromWindow();
     }
 
     // Suelta todo (al abrir el menú o al irse la app a segundo plano)
     void releaseAll() {
+        boolean redrawLocks = !animateControls && !latched.isEmpty();
         for (Finger f : fingers) {
             if (f.modWindow) {
                 host.modTouch(MotionEvent.ACTION_CANCEL, f.id, 0, 0);
@@ -678,9 +687,27 @@ final class TouchPad extends View {
         }
         removeCallbacks(cameraStop);
         pulse = 0;
-        java.util.Arrays.fill(latched, false);
+        latched.clear();
         lx = ly = rx = ry = 0;
         update();
+        if (redrawLocks) invalidate();
+    }
+
+    void configurationChanged() {
+        if (selected != null && (!selected.enabled() || !cfg.controls.contains(selected))) selected = null;
+        latched.removeIf(c -> !active(c) || !c.hold || !cfg.controls.contains(c));
+        for (Finger f : fingers) {
+            if (f.ctl == null || !f.ctl.combo()) continue;
+            if (active(f.ctl) && cfg.controls.contains(f.ctl)) f.mask = f.ctl.hold ? 0 : cfg.buttons(f.ctl);
+            else {
+                f.ctl = null;
+                f.id = -1;
+                f.mask = 0;
+            }
+        }
+        artwork.keySet().removeIf(c -> !cfg.controls.contains(c));
+        update();
+        invalidate();
     }
 
     // ---- la barra del modo edición ------------------------------------------------------------------------------------
@@ -704,7 +731,7 @@ final class TouchPad extends View {
             case BAR_EDIT: return "Edit";
             case BAR_ADD: return "Add";
             case BAR_DELETE: return "Delete";
-            case BAR_HIDE: return selected != null && !cfg.shown[selected.ordinal()] ? "Show" : "Hide";
+            case BAR_HIDE: return selected != null && !selected.shown ? "Show" : "Hide";
             case BAR_GRID: return cfg.grid ? "Grid ✓" : "Grid";
             case BAR_RESET: return "Reset";
             default: return "Done";
@@ -719,7 +746,7 @@ final class TouchPad extends View {
                 case BAR_SMALLER:
                 case BAR_BIGGER:
                     if (selected != null) {
-                        float[] p = cfg.place[selected.ordinal()];
+                        float[] p = selected.place;
                         p[2] = clamp(p[2] + (i == BAR_BIGGER ? 0.1f : -0.1f), 0.5f, 2.5f);
                     }
                     break;
@@ -727,19 +754,9 @@ final class TouchPad extends View {
                     if (selected != null) host.editControl(selected);
                     break;
                 case BAR_ADD: {
-                    int k = cfg.freeCombo();
-                    if (k < 0) {
-                        hint = "All " + Controls.COMBOS + " added buttons are in use: clear one in Settings → Combos.";
-                        break;
-                    }
-                    Ctl c = Ctl.values()[Ctl.COMBO1.ordinal() + k];
-                    float[] p = cfg.place[c.ordinal()];
-                    p[0] = 0.5f;
-                    p[1] = 0.5f;
-                    p[2] = 1;
-                    cfg.shown[c.ordinal()] = true;
-                    selected = c;
-                    host.addButton(k);
+                    Control c = cfg.newCombo(cfg.common);
+                    c.place[0] = c.place[1] = 0.5f;
+                    host.addButton(c);
                     break;
                 }
                 case BAR_DELETE:
@@ -748,13 +765,13 @@ final class TouchPad extends View {
                     } else if (!selected.combo()) {
                         hint = "Only buttons you added can be deleted: Hide takes this one off the screen.";
                     } else {
-                        cfg.removeButton(selected.comboIndex());
+                        cfg.removeButton(selected);
                         selected = null;
                         host.buttonRemoved();
                     }
                     break;
                 case BAR_HIDE:
-                    if (selected != null && selected != Ctl.MENU) cfg.shown[selected.ordinal()] = !cfg.shown[selected.ordinal()];
+                    if (selected != null && selected.kind != Ctl.MENU) selected.shown = !selected.shown;
                     break;
                 case BAR_GRID:
                     cfg.grid = !cfg.grid;
@@ -782,7 +799,7 @@ final class TouchPad extends View {
 
     @Override
     protected void onDraw(Canvas c) {
-        if (dirtyGlyphs == -1L) syncAppearance(null);
+        if (layoutDirty) syncAppearance(null);
         int alpha = Math.round(255 * cfg.opacity / 100f);
         if (editing && cfg.grid) {  // (faint lines, a stronger one every fifth)
             float g = gridStep();
@@ -797,10 +814,10 @@ final class TouchPad extends View {
                 c.drawRect(0, gy, getWidth(), gy + 1, barPaint);
             }
         }
-        for (Ctl ctl : CONTROLS) {
+        for (Control ctl : cfg.controls) {
             if (!active(ctl)) continue;
-            int a = alpha * cfg.alpha[ctl.ordinal()] / 100;
-            if (editing && !cfg.shown[ctl.ordinal()]) a = a / 3;  // (escondido: se ve tenue, para poder enseñarlo)
+            int a = alpha * ctl.alpha / 100;
+            if (editing && !ctl.shown) a = a / 3;  // (escondido: se ve tenue, para poder enseñarlo)
             if (editing && ctl == selected) a = 255;
             if (editing || !c.isHardwareAccelerated()) draw(c, ctl, a);
             else drawRetained(c, ctl, a);
@@ -815,15 +832,14 @@ final class TouchPad extends View {
             }
         }
         if (editing) drawBar(c);
-        if (!editing && c.isHardwareAccelerated()) dirtyGlyphs = 0;
+        if (!editing && c.isHardwareAccelerated()) layoutDirty = false;
     }
 
-    private void drawRetained(Canvas canvas, Ctl ctl, int alpha) {
-        int k = ctl.ordinal();
-        Appearance appearance = artwork[k];
-        if (appearance.node == null) appearance.node = new RenderNode(ctl.name());
+    private void drawRetained(Canvas canvas, Control ctl, int alpha) {
+        Appearance appearance = appearance(ctl);
+        if (appearance.node == null) appearance.node = new RenderNode(ctl.id);
         RenderNode node = appearance.node;
-        if ((dirtyGlyphs & (1L << k)) != 0 || !node.hasDisplayList()) {
+        if (layoutDirty || appearance.dirty || !node.hasDisplayList()) {
             node.setPosition(0, 0, getWidth(), getHeight());
             Canvas recording = node.beginRecording();
             try {
@@ -831,58 +847,58 @@ final class TouchPad extends View {
             } finally {
                 node.endRecording();
             }
+            appearance.dirty = false;
         }
         canvas.drawRenderNode(node);
     }
 
-    private void draw(Canvas c, Ctl ctl, int a) {
+    private void draw(Canvas c, Control ctl, int a) {
         float x = cx(ctl), y = cy(ctl), r = radius(ctl);
-        final int k = ctl.ordinal();
-        Appearance state = artwork[k];
+        Appearance state = appearance(ctl);
         boolean down = state.down;
-        android.graphics.Bitmap picture = cfg.image[k] ? bitmap(ctl) : null;
-        if (ctl == Ctl.MOD) {  // (its own text, or the look it was given)
-            glyphs.custom(c, x, y, r, cfg.shape[k] == 0 ? 1 : cfg.shape[k], cfg.icon[k],
-                    cfg.label[k] != null ? cfg.label[k] : "MOD", false, down, a, Controls.COLOR_FILLS[cfg.color[k]], picture,
-                    cfg.outline[k] / 100f, cfg.fit[k]);
+        android.graphics.Bitmap picture = ctl.image ? bitmap(ctl) : null;
+        if (ctl.kind == Ctl.MOD) {  // (its own text, or the look it was given)
+            glyphs.custom(c, x, y, r, ctl.shape == 0 ? 1 : ctl.shape, ctl.icon,
+                    ctl.label != null ? ctl.label : "MOD", false, down, a, Controls.COLOR_FILLS[ctl.color], picture,
+                    ctl.outline / 100f, ctl.fit);
             return;
         }
-        if (ctl == Ctl.MENU && cfg.styled(ctl)) {  // (its gear, unless it has an icon or a label)
-            glyphs.custom(c, x, y, r, cfg.shape[k] == 0 ? 1 : cfg.shape[k], cfg.icon[k], cfg.label[k], false, down, a,
-                    Controls.COLOR_FILLS[cfg.color[k]], picture, cfg.outline[k] / 100f, cfg.fit[k]);
+        if (ctl.kind == Ctl.MENU && Controls.styled(ctl)) {  // (its gear, unless it has an icon or a label)
+            glyphs.custom(c, x, y, r, ctl.shape == 0 ? 1 : ctl.shape, ctl.icon, ctl.label, false, down, a,
+                    Controls.COLOR_FILLS[ctl.color], picture, ctl.outline / 100f, ctl.fit);
             return;
         }
-        if (Controls.isButton(ctl) && (cfg.styled(ctl) || single(ctl))) {
+        if (Controls.isButton(ctl) && (Controls.styled(ctl) || single(ctl))) {
             // (a button with a look of its own; a combo of one button looks like that button; tap to hold shows a dot)
-            int shape = cfg.shape[k];
+            int shape = ctl.shape;
             if (shape == 0) shape = ctl.combo() && !single(ctl) ? 2 : 1;
-            String text = cfg.label[k] != null ? cfg.label[k]
-                    : ctl.combo() ? Controls.names(cfg.combo[ctl.comboIndex()]) : buttonText(ctl);
-            glyphs.custom(c, x, y, r, shape, cfg.icon[k], text, cfg.hold[k], down, a, Controls.COLOR_FILLS[cfg.color[k]],
-                    picture, cfg.outline[k] / 100f, cfg.fit[k]);
+            String text = ctl.label != null ? ctl.label
+                    : ctl.combo() ? Controls.names(ctl.combo) : buttonText(ctl.kind);
+            glyphs.custom(c, x, y, r, shape, ctl.icon, text, ctl.hold, down, a, Controls.COLOR_FILLS[ctl.color],
+                    picture, ctl.outline / 100f, ctl.fit);
             return;
         }
-        switch (ctl) {
+        switch (ctl.kind) {
             case LSTICK:
-                glyphs.stick(c, x, y, r, state.x, state.y, state.held, state.click, a, cfg.shape[k],
-                        Controls.COLOR_FILLS[cfg.color[k]], cfg.outline[k] / 100f, picture, cfg.fit[k]);
+                glyphs.stick(c, x, y, r, state.x, state.y, state.held, state.click, a, ctl.shape,
+                        Controls.COLOR_FILLS[ctl.color], ctl.outline / 100f, picture, ctl.fit);
                 break;
             case RSTICK:
-                glyphs.stick(c, x, y, r, state.x, state.y, state.held, state.click, a, cfg.shape[k],
-                        Controls.COLOR_FILLS[cfg.color[k]], cfg.outline[k] / 100f, picture, cfg.fit[k]);
+                glyphs.stick(c, x, y, r, state.x, state.y, state.held, state.click, a, ctl.shape,
+                        Controls.COLOR_FILLS[ctl.color], ctl.outline / 100f, picture, ctl.fit);
                 break;
             case DPAD:
-                glyphs.dpad(c, x, y, r, state.dirs, a, Controls.COLOR_FILLS[cfg.color[k]], cfg.outline[k] / 100f, picture,
-                        cfg.fit[k]);
+                glyphs.dpad(c, x, y, r, state.dirs, a, Controls.COLOR_FILLS[ctl.color], ctl.outline / 100f, picture,
+                        ctl.fit);
                 break;
             case A: case B: case X: case Y:
-                glyphs.face(c, x, y, r, ctl.name(), down, a);
+                glyphs.face(c, x, y, r, ctl.kind.name(), down, a);
                 break;
             case L: case R:
-                glyphs.shoulder(c, x, y, r * 2, r * 0.9f, ctl.name(), false, ctl == Ctl.L, down, a);
+                glyphs.shoulder(c, x, y, r * 2, r * 0.9f, ctl.kind.name(), false, ctl.kind == Ctl.L, down, a);
                 break;
             case ZL: case ZR:
-                glyphs.shoulder(c, x, y, r * 2, r * 1.3f, ctl.name(), true, ctl == Ctl.ZL, down, a);
+                glyphs.shoulder(c, x, y, r * 2, r * 1.3f, ctl.kind.name(), true, ctl.kind == Ctl.ZL, down, a);
                 break;
             case MINUS:
                 glyphs.small(c, x, y, r, Glyphs.Small.MINUS, down, a);
@@ -900,12 +916,12 @@ final class TouchPad extends View {
                 glyphs.small(c, x, y, r, Glyphs.Small.R3, down || state.click, a);
                 break;
             default:
-                glyphs.combo(c, x, y, r, Controls.names(cfg.combo[ctl.comboIndex()]), down, a);
+                glyphs.combo(c, x, y, r, Controls.names(ctl.combo), down, a);
                 break;
         }
     }
 
-    private boolean single(Ctl ctl) { return ctl.combo() && Long.bitCount(cfg.combo[ctl.comboIndex()]) == 1; }
+    private boolean single(Control ctl) { return ctl.combo() && Long.bitCount(ctl.combo) == 1; }
 
     private static String buttonText(Ctl c) {
         switch (c) {
@@ -915,13 +931,13 @@ final class TouchPad extends View {
         }
     }
 
-    private boolean pressed(Ctl ctl) {
-        for (Finger f : fingers) if (f.id >= 0 && f.ctl == ctl && !editing) return ctl != Ctl.MENU || !f.moved;
+    private boolean pressed(Control ctl) {
+        for (Finger f : fingers) if (f.id >= 0 && f.ctl == ctl && !editing) return ctl.kind != Ctl.MENU || !f.moved;
         return false;
     }
     private int dpadHeld() {
         int d = 0;
-        for (Finger f : fingers) if (f.id >= 0 && f.ctl == Ctl.DPAD) d |= f.dirs;
+        for (Finger f : fingers) if (f.id >= 0 && f.ctl != null && f.ctl.kind == Ctl.DPAD) d |= f.dirs;
         return d;
     }
 
@@ -951,7 +967,7 @@ final class TouchPad extends View {
         c.drawText(hint, rect.centerX(), rect.centerY() + getHeight() * 0.012f, barText);
     }
 
-    private String label(Ctl c) {
+    private String label(Control c) {
         String name = cfg.name(c);
         return c.combo() || name.length() <= 2 ? name : name.toLowerCase(java.util.Locale.ROOT);
     }

@@ -1,5 +1,6 @@
 package io.github.iamwilmar.mhriseport;
 
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
@@ -30,6 +31,9 @@ import java.util.List;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
 
+import io.github.iamwilmar.mhriseport.Controls.ComboGroup;
+import io.github.iamwilmar.mhriseport.Controls.Control;
+
 
 // Settings menu drawn over the game, styled after the game's own menus: dark wine panels with a bronze border, gold
 // titles over the red and green rule, and a "?" on each row that expands its help text. Opened from the gear button
@@ -45,6 +49,7 @@ final class SettingsMenu {
 
     private final GameActivity activity;
     private final Controls cfg;
+    private ComboGroup editingGroup;
     private final Dialog dialog;
     private final LinearLayout list, sections;
     private final ScrollView scroll;
@@ -75,6 +80,7 @@ final class SettingsMenu {
     SettingsMenu(GameActivity activity, Controls cfg) {
         this.activity = activity;
         this.cfg = cfg;
+        editingGroup = cfg.common;
         chinese = usesChinese(activity);
         mapNames = mappingNames();
         this.scale = sizeFactor(activity);
@@ -1060,7 +1066,7 @@ final class SettingsMenu {
                     activity.startEditing();
                 });
         action(tr("Export layout", "导出布局"), tr("Saves the whole touch layout to a file: where each control is, its look and pictures, "
-                + "and the combos with their controller buttons. To keep it, or give it to someone.", "将所有控件的位置、外观、图片，以及组合键和实体手柄绑定保存到文件。"), () -> {
+                + "and the combo groups with their controller bindings.", "将控件的位置、外观、图片，以及组合键分组和手柄绑定保存到文件。"), () -> {
                     dialog.dismiss();
                     activity.exportLayout();
                 });
@@ -1078,25 +1084,89 @@ final class SettingsMenu {
                 });
 
         // (showing and hiding each control is in Edit layout: Hide / Show on the chosen one)
-        if (!cfg.shown[Controls.Ctl.RSTICK.ordinal()] && !cfg.cameraSwipe)
+        if (!cfg.control(Controls.Ctl.RSTICK).shown && !cfg.cameraSwipe)
             note(tr("The right stick is hidden and camera swipe is off: nothing on the screen turns the camera. Show the stick "
                     + "in Edit layout, or turn camera swipe on.", "右摇杆已隐藏，滑动视角也已关闭。若要用触屏转动镜头，请在编辑布局中显示右摇杆，或开启滑动视角。"));
     }
 
-    private void buildCombos() {
-        header(tr("Combos", "组合键"));
-        note(tr("A combo presses several buttons at once: with its button on the screen, or with one (or two) of the controller's. "
-                + "The layout editor's Add and Copy as a new button make combos too, so every added button can be fired "
-                + "from a controller.", "组合键可同时按下多个按键，用触屏或手柄上的一至两个按键触发。布局编辑器中添加或复制的按键也可在此绑定。"));
-        for (int i = 0; i < Controls.COMBOS; i++) {
-            final int k = i;
-            String value = cfg.combo[k] == 0 ? tr("None", "无")
-                                             : Controls.names(cfg.combo[k]) + (cfg.comboPad[k] != 0
-                                                       ? tr("  ·  pad: ", "  ·  手柄：") + Controls.names(cfg.comboPad[k]) : "")
-                                                       + (cfg.comboKey[k] != 0 ? tr("  ·  key: ", "  ·  键位：") + Controls.keyName(cfg.comboKey[k]) : "");
-            row(cfg.comboName(k), value, tr("Choose the buttons it presses and, if you like, the controller button that does it.", "选择要同时按下的按键，也可指定触发它的实体按键。"), v -> editCombo(k), false);
-        }
+    private String groupName(ComboGroup group) {
+        return group == cfg.common ? tr("General", "通用") : group.name;
+    }
 
+    private String[] groupNames() {
+        return cfg.groups.stream().map(this::groupName).toArray(String[]::new);
+    }
+
+    private void buildCombos() {
+        header(tr("Combo groups", "组合键分组"));
+        for (ComboGroup group : cfg.groups) {
+            toggle(groupName(group), tr("Switches this group's touch buttons, controller chords and mapped keys.",
+                    "同时开启或关闭本组的触屏按键、手柄组合触发和实体键绑定。"),
+                    () -> group.enabled ? 1 : 0, v -> group.enabled = v != 0);
+        }
+        if (cfg.groups.size() > 1) note(tr("For identical triggers, the first enabled group above takes priority.",
+                "有相同触发键时，按上面分组的顺序，优先使用最靠前的已开启分组。"));
+        action(tr("New group", "新建分组"), tr("Create a group for a weapon or play style.", "为武器或打法创建一组组合键。"),
+                () -> nameGroup(null));
+
+        header(tr("Edit combos", "编辑组合键"));
+        if (!cfg.groups.contains(editingGroup)) editingGroup = cfg.common;
+        final ComboGroup group = editingGroup;
+        if (cfg.groups.size() > 1) {
+            String title = tr("Group to edit", "编辑分组");
+            row(title, groupName(group) + "  ▾", tr("Choose which group's combos to edit.", "选择要编辑哪一组组合键。"),
+                    v -> dropDown(title, groupNames(), cfg.groups.indexOf(group), i -> {
+                        editingGroup = cfg.groups.get(i);
+                        build();
+                    }), false);
+        }
+        if (group != cfg.common) {
+            action(tr("Rename group", "重命名分组"), "", () -> nameGroup(group));
+            action(tr("Delete group", "删除分组"), tr("Moves its combos to General.", "组内组合键会移到「通用」。"),
+                    () -> new AlertDialog.Builder(activity)
+                            .setTitle(tr("Delete group", "删除分组") + " · " + groupName(group))
+                            .setMessage(tr("Its combos will move to General.", "组内组合键将移到「通用」。"))
+                            .setNegativeButton(tr("Cancel", "取消"), null)
+                            .setPositiveButton(tr("Delete", "删除"), (d, v) -> {
+                                cfg.removeGroup(group);
+                                editingGroup = cfg.common;
+                                changed();
+                                build();
+                            }).show());
+        }
+        action(tr("Add action / combo", "添加动作／组合键"),
+                tr("Choose one button for an action or several for a combo.", "选一个按键可创建独立动作，选多个可创建组合键。"),
+                () -> editCombo(cfg.newCombo(group)));
+        for (Control c : cfg.controls) {
+            if (c.group != group) continue;
+            String value = Controls.names(c.combo)
+                    + (c.hold ? tr("  ·  Tap to lock", "  ·  点按锁定") : "")
+                    + (c.comboPad == 0 ? "" : tr("  ·  Pad: ", "  ·  手柄：") + Controls.names(c.comboPad))
+                    + (c.comboKey == 0 ? "" : tr("  ·  Key: ", "  ·  键位：") + Controls.keyName(c.comboKey));
+            row(cfg.name(c), value, "", v -> editCombo(c), false);
+        }
+    }
+
+    private void nameGroup(ComboGroup group) {
+        new TextPrompt(activity, chinese).show(group == null ? tr("New group", "新建分组") : tr("Rename group", "重命名分组"),
+                tr("Group name", "分组名称"), group == null ? "" : group.name, "", 1, 24, false, false, text -> {
+                    if (text == null || text.trim().isEmpty()) return;
+                    String name = text.trim();
+                    for (ComboGroup other : cfg.groups) {
+                        if (other == group || !groupName(other).equalsIgnoreCase(name)) continue;
+                        android.widget.Toast.makeText(activity, tr("This group name already exists.", "这个分组名称已存在。"),
+                                android.widget.Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (group == null) {
+                        editingGroup = new ComboGroup(name, false);
+                        cfg.groups.add(editingGroup);
+                    } else {
+                        group.name = name;
+                    }
+                    changed();
+                    build();
+                });
     }
 
     private void buildController() {
@@ -1131,18 +1201,13 @@ final class SettingsMenu {
         note(tr("Any key of a controller or a keyboard can fire one of your added buttons or combos (Combos, and the layout "
                 + "editor's Add): while it's held the game gets all of its buttons. Tap one, then press the key.", "可以用手柄或键盘的任意键触发已添加的按键或组合键。点选一项后按下要绑定的键。"));
         boolean any = false;
-        for (int i = 0; i < Controls.COMBOS; i++) {
-            if (cfg.combo[i] == 0) continue;
+        for (Control c : cfg.controls) {
+            if (!c.combo()) continue;
             any = true;
-            final int k = i;
-            final String name = cfg.comboName(k);
-            row(name + "  (" + Controls.names(cfg.combo[k]) + ")", cfg.comboKey[k] == 0 ? tr("None", "无") : Controls.keyName(cfg.comboKey[k]),
-                    tr("The controller or keyboard key that presses ", "选择用来触发此组合的手柄键或键盘键：") + Controls.names(cfg.combo[k]) + ".",
-                    v -> captureKey(name, cfg.comboKey[k], key -> {
-                        for (int j = 0; j < Controls.COMBOS; j++)
-                            if (cfg.comboKey[j] == key) cfg.comboKey[j] = 0;  // (one key, one of them)
-                        cfg.comboKey[k] = key;
-                    }), false);
+            String name = groupName(c.group) + " · " + cfg.name(c);
+            row(name + "  (" + Controls.names(c.combo) + ")", c.comboKey == 0 ? tr("None", "无") : Controls.keyName(c.comboKey),
+                    tr("The controller or keyboard key that presses ", "选择用来触发此组合的手柄键或键盘键：") + Controls.names(c.combo) + ".",
+                    v -> captureKey(name, c.comboKey, key -> cfg.bindComboKey(c, key)), false);
         }
         if (!any) note(tr("None yet: make one in Combos, or with Add in Edit layout.", "尚无自定义按键。可在「组合键」或「编辑布局」中添加。"));
     }
@@ -1167,6 +1232,10 @@ final class SettingsMenu {
 
     // The same for anything a key is mapped to: set gets the key pressed, or 0 for Default (none)
     private void captureKey(String what, int current, IntConsumer set) {
+        captureKey(what, current, set, true);
+    }
+
+    private void captureKey(String what, int current, IntConsumer set, boolean apply) {
         final Dialog d = new Dialog(activity);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout box = new LinearLayout(activity);
@@ -1189,8 +1258,10 @@ final class SettingsMenu {
             done[0] = true;
             set.accept(key);
             d.dismiss();
-            changed();
-            build();
+            if (apply) {
+                changed();
+                build();
+            }
         };
         d.setOnKeyListener((dialog, keyCode, ev) -> {
             // (a controller's, or a physical keyboard's: not the on-screen one's)
@@ -1226,8 +1297,10 @@ final class SettingsMenu {
             done[0] = true;
             set.accept(0);
             d.dismiss();
-            changed();
-            build();
+            if (apply) {
+                changed();
+                build();
+            }
         });
         TextView cancel = button(tr("Cancel", "取消"), true);
         cancel.setOnClickListener(v -> {
@@ -1346,8 +1419,7 @@ final class SettingsMenu {
     // Its size and opacity (sliders), its colour, edge and a picture; the shape too but for the d-pad's (a stick's is
     // its base's), an icon and a label for a button or the menu; and for a button tap to hold, and a combo's buttons
     // or a copy of a console button as a new one (a combo of that button alone, so a controller button can fire it too)
-    void editControl(Controls.Ctl c) {
-        final int k = c.ordinal();
+    void editControl(Control c) {
         final Dialog d = new Dialog(activity);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout box = new LinearLayout(activity);
@@ -1361,17 +1433,17 @@ final class SettingsMenu {
         box.addView(rule(GREEN, 1));
 
         final TextView sizeValue = text("", 16, GOLD, false);
-        Runnable showSize = () -> sizeValue.setText(Math.round(cfg.place[k][2] * 100) + " %");
+        Runnable showSize = () -> sizeValue.setText(Math.round(c.place[2] * 100) + " %");
         showSize.run();
         box.addView(rowView(tr("Size", "大小"), sizeValue, tr("This control's size, on top of the size of all of them (Touch controls).", "在全局触控大小基础上调整此控件的大小。")));
         SeekBar size = new SeekBar(activity);
         size.setMax(200);  // (50 % to 250 %)
-        size.setProgress(Math.round(cfg.place[k][2] * 100) - 50);
+        size.setProgress(Math.round(c.place[2] * 100) - 50);
         size.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar bar, int value, boolean user) {
                 if (!user) return;
-                cfg.place[k][2] = (value + 50) / 100f;
+                c.place[2] = (value + 50) / 100f;
                 showSize.run();
                 changed();
             }
@@ -1383,17 +1455,17 @@ final class SettingsMenu {
         box.addView(size);
 
         final TextView alphaValue = text("", 16, GOLD, false);
-        Runnable showAlpha = () -> alphaValue.setText(cfg.alpha[k] + " %");
+        Runnable showAlpha = () -> alphaValue.setText(c.alpha + " %");
         showAlpha.run();
         box.addView(rowView(tr("Opacity", "不透明度"), alphaValue, tr("This control's opacity, as a share of the opacity of all of them.", "相对于全局不透明度调整此控件的不透明度。")));
         SeekBar alpha = new SeekBar(activity);
         alpha.setMax(90);  // (10 % to 100 %)
-        alpha.setProgress(cfg.alpha[k] - 10);
+        alpha.setProgress(c.alpha - 10);
         alpha.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar bar, int value, boolean user) {
                 if (!user) return;
-                cfg.alpha[k] = value + 10;
+                c.alpha = value + 10;
                 showAlpha.run();
                 changed();
             }
@@ -1405,26 +1477,26 @@ final class SettingsMenu {
         box.addView(alpha);
 
         final boolean button = Controls.isButton(c), stick = Controls.isStick(c),
-                menu = c == Controls.Ctl.MENU || c == Controls.Ctl.MOD;
-        if (c != Controls.Ctl.DPAD)
-            box.addView(pickRow(tr("Shape", "形状"), chinese ? new String[]{"默认", "圆形", "圆角方形", "方形"} : Controls.SHAPES, () -> cfg.shape[k], v -> cfg.shape[k] = v,
+                menu = c.kind == Controls.Ctl.MENU || c.kind == Controls.Ctl.MOD;
+        if (c.kind != Controls.Ctl.DPAD)
+            box.addView(pickRow(tr("Shape", "形状"), chinese ? new String[]{"默认", "圆形", "圆角方形", "方形"} : Controls.SHAPES, () -> c.shape, v -> c.shape = v,
                     stick ? tr("The stick's base. Its own: the usual circle.", "摇杆底座的形状。默认使用圆形。")
                           : tr("Its own: the usual look (a combo of one button looks like that button).", "默认使用原有外观，单键组合与对应的按键外观一致。")));
         if (button || menu)
-            box.addView(pickRow(tr("Icon", "图标"), chinese ? new String[]{"无（文字）", "上箭头", "下箭头", "左箭头", "右箭头", "星形", "菱形", "盾牌", "刀刃", "准星", "短横线"} : Controls.ICONS, () -> cfg.icon[k], v -> cfg.icon[k] = v,
-                    menu ? (c == Controls.Ctl.MOD ? tr("An icon instead of MOD.", "用图标替换 MOD 文字。") : tr("An icon instead of the gear.", "用图标替换齿轮。")) : tr("An icon instead of the button's letters.", "用图标替换按键文字。")));
+            box.addView(pickRow(tr("Icon", "图标"), chinese ? new String[]{"无（文字）", "上箭头", "下箭头", "左箭头", "右箭头", "星形", "菱形", "盾牌", "刀刃", "准星", "短横线"} : Controls.ICONS, () -> c.icon, v -> c.icon = v,
+                    menu ? (c.kind == Controls.Ctl.MOD ? tr("An icon instead of MOD.", "用图标替换 MOD 文字。") : tr("An icon instead of the gear.", "用图标替换齿轮。")) : tr("An icon instead of the button's letters.", "用图标替换按键文字。")));
         final TextView edgeValue = text("", 16, GOLD, false);
-        Runnable showEdge = () -> edgeValue.setText(cfg.outline[k] == 0 ? tr("None", "无") : cfg.outline[k] + " %");
+        Runnable showEdge = () -> edgeValue.setText(c.outline == 0 ? tr("None", "无") : c.outline + " %");
         showEdge.run();
         box.addView(rowView(tr("Outline", "描边"), edgeValue, tr("The width of its bronze edge (0: none).", "铜色边框宽度，0 表示无边框。")));
         SeekBar edge = new SeekBar(activity);
         edge.setMax(300);
-        edge.setProgress(cfg.outline[k]);
+        edge.setProgress(c.outline);
         edge.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar bar, int value, boolean user) {
                 if (!user) return;
-                cfg.outline[k] = value;
+                c.outline = value;
                 showEdge.run();
                 changed();
             }
@@ -1434,28 +1506,28 @@ final class SettingsMenu {
         edge.setPadding(dp(16), dp(10), dp(16), dp(10));
         goldBar(edge);
         box.addView(edge);
-        box.addView(pickRow(tr("Colour", "颜色"), chinese ? new String[]{"酒红（游戏默认）", "黑色", "深红", "藏蓝", "墨绿", "紫色", "灰蓝", "透明"} : Controls.COLORS, () -> cfg.color[k], v -> cfg.color[k] = v,
+        box.addView(pickRow(tr("Colour", "颜色"), chinese ? new String[]{"酒红（游戏默认）", "黑色", "深红", "藏蓝", "墨绿", "紫色", "灰蓝", "透明"} : Controls.COLORS, () -> c.color, v -> c.color = v,
                 stick ? tr("The stick's base and knob. Clear: only the edges, the game showing through.", "摇杆底座与摇杆帽的颜色。透明时仅显示轮廓。")
                       : tr("Its plate. Clear: only its edge, the game showing through.", "按键底色。透明时仅显示轮廓。")));
         final TextView labelValue = text("", 16, GOLD, false);
-        Runnable showLabel = () -> labelValue.setText(cfg.label[k] == null ? tr("Its own", "默认") : cfg.label[k]);
+        Runnable showLabel = () -> labelValue.setText(c.label == null ? tr("Its own", "默认") : c.label);
         showLabel.run();
         LinearLayout labelRow = rowView(tr("Label", "标签"), labelValue, tr("Your own text on it instead of ", "输入自定义文字以替换") + (menu ? tr("the gear", "齿轮图标") : tr("its letters", "按键文字"))
                 + tr(" (empty: its own).", "（留空使用默认值）。"));
         labelRow.setOnClickListener(v -> new TextPrompt(activity, chinese).show(tr("Label", "标签"), tr("Empty for its own", "留空使用默认值"),
-                cfg.label[k] == null ? "" : cfg.label[k], "", 0, 12, false, false, text -> {
+                c.label == null ? "" : c.label, "", 0, 12, false, false, text -> {
                     if (text == null) return;
-                    cfg.label[k] = text.trim().isEmpty() ? null : text.trim();
+                    c.label = text.trim().isEmpty() ? null : text.trim();
                     showLabel.run();
                     changed();
                 }));
-        if (button || menu) box.addView(labelRow);
-        final TextView imageValue = text(cfg.image[k] ? tr("Yours  ▾", "自定义  ▾") : tr("None  ▾", "无  ▾"), 16, GOLD, false);
+        if ((button && !c.combo()) || menu) box.addView(labelRow);
+        final TextView imageValue = text(c.image ? tr("Yours  ▾", "自定义  ▾") : tr("None  ▾", "无  ▾"), 16, GOLD, false);
         LinearLayout imageRow = rowView(tr("Picture", "图像"), imageValue,
                 (stick ? tr("An image of yours as the stick's knob (it moves with your thumb)", "使用自选图片作为随手指移动的摇杆帽")
                        : tr("An image of yours instead of its drawing", "使用自选图片替换控件图案"))
                         + tr(", kept with the layout (and in exported layouts). Pressed, it darkens.", "，图片随布局保存和导出。按下时图片会变暗。"));
-        imageRow.setOnClickListener(v -> dropDown(tr("Picture", "图像"), cfg.image[k] ? new String[] {tr("Choose another…", "更换图片…"), tr("Remove", "移除")}
+        imageRow.setOnClickListener(v -> dropDown(tr("Picture", "图像"), c.image ? new String[] {tr("Choose another…", "更换图片…"), tr("Remove", "移除")}
                                                                             : new String[] {tr("Choose an image…", "选择图片…")}, -1, i -> {
             if (i == 1) {
                 cfg.clearImage(c);
@@ -1468,45 +1540,41 @@ final class SettingsMenu {
         }));
         box.addView(imageRow);
         box.addView(pickRow(tr("Picture shape", "图片形状"), new String[] {stick ? tr("Cut round", "裁成圆形") : tr("Cut to the button", "裁成按键形状"), tr("The picture's own", "原图比例")},
-                () -> cfg.fit[k] ? 1 : 0, v -> cfg.fit[k] = v != 0,
+                () -> c.fit ? 1 : 0, v -> c.fit = v != 0,
                 stick ? tr("Cut round: the picture fills the knob, with its edge. The picture's own: only the picture, "
                         + "in its proportions (the stick still takes touches on its whole base).", "裁成圆形会填满摇杆帽并保留边框。原图比例仅显示图片，整个底座仍可触控。")
                       : tr("Cut to the control: the picture fills its shape, with its edge. The picture's own: only the "
                         + "picture, in its proportions, and only where it's drawn takes touches (a see-through "
                         + "background doesn't).", "裁成按键形状会填满控件并保留边框。按原图比例显示时，只有非透明部分响应触控。")));
         if (button) {
-            box.addView(pickRow(tr("Tap to hold", "点按锁定"), new String[] {tr("Off", "关"), tr("On", "开")}, () -> cfg.hold[k] ? 1 : 0, v -> cfg.hold[k] = v != 0,
-                    tr("On: a tap presses it and keeps it pressed until the next tap (a small diamond shows it).", "点按一次保持按下，再点一次松开。小菱形表示已锁定。")));
             if (c.combo()) {
-                LinearLayout r = rowView(tr("Buttons and controller button", "按键组合及触发键"), text("›", 16, GOLD, false),
-                        tr("What it presses, and the controller button that does the same.", "设置要同时按下的按键，以及触发此组合的实体按键。"));
+                LinearLayout r = rowView(tr("Edit action / combo", "编辑动作／组合键"), text("›", 16, GOLD, false),
+                        tr("Edit the name, output buttons, touch trigger and group.", "设置名称、输出按键、触屏触发方式和所属分组。"));
                 r.setOnClickListener(v -> {
                     d.dismiss();
-                    editCombo(c.comboIndex());
+                    editCombo(c);
                 });
                 box.addView(r);
             } else {
+                box.addView(pickRow(tr("Tap to hold", "点按锁定"), new String[] {tr("Off", "关"), tr("On", "开")}, () -> c.hold ? 1 : 0, v -> c.hold = v != 0,
+                        tr("A tap holds the button until the next tap.", "点按一次保持按下，再点一次松开。")));
                 LinearLayout r = rowView(tr("Copy as a new button", "复制为新按键"), text("›", 16, GOLD, false),
-                        tr("Adds another ", "添加一个新的 ") + Controls.label(c) + tr(" button (a combo of it alone: Settings → Combos, where a "
+                        tr("Adds another ", "添加一个新的 ") + Controls.label(c.kind) + tr(" button (a combo of it alone: Settings → Combos, where a "
                                 + "controller button can fire it too).", "按键，可在「设置 → 组合键」中为其绑定实体按键。"));
                 r.setOnClickListener(v -> {
-                    int j = cfg.freeCombo();
-                    if (j < 0) return;
-                    Controls.Ctl copy = Controls.Ctl.values()[Controls.Ctl.COMBO1.ordinal() + j];
-                    cfg.combo[j] = cfg.buttons(c);
-                    cfg.comboPad[j] = 0;
-                    float[] p = cfg.place[copy.ordinal()];
-                    p[0] = Math.min(0.95f, cfg.place[k][0] + 0.06f);
-                    p[1] = cfg.place[k][1];
-                    p[2] = cfg.place[k][2];
-                    cfg.shown[copy.ordinal()] = true;
-                    cfg.shape[copy.ordinal()] = cfg.shape[k];
-                    cfg.icon[copy.ordinal()] = cfg.icon[k];
-                    cfg.hold[copy.ordinal()] = cfg.hold[k];
-                    cfg.color[copy.ordinal()] = cfg.color[k];
-                    cfg.alpha[copy.ordinal()] = cfg.alpha[k];
-                    cfg.label[copy.ordinal()] = cfg.label[k];
-                    cfg.outline[copy.ordinal()] = cfg.outline[k];
+                    Control copy = cfg.newCombo(cfg.common);
+                    copy.combo = cfg.buttons(c);
+                    copy.place[0] = Math.min(0.95f, c.place[0] + 0.06f);
+                    copy.place[1] = c.place[1];
+                    copy.place[2] = c.place[2];
+                    copy.shape = c.shape;
+                    copy.icon = c.icon;
+                    copy.hold = c.hold;
+                    copy.color = c.color;
+                    copy.alpha = c.alpha;
+                    copy.label = c.label;
+                    copy.outline = c.outline;
+                    cfg.controls.add(copy);
                     d.dismiss();
                     changed();
                 });
@@ -1562,23 +1630,41 @@ final class SettingsMenu {
 
     // ---- combo editor ---------------------------------------------------------------------------------------------------
 
-    void editCombo(int k) {
+    void editCombo(Control c) {
+        boolean existing = cfg.controls.contains(c);
         final Dialog d = new Dialog(activity);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(12), dp(16), dp(14));
         box.setBackground(plate(PANEL, 2, 0));
-        TextView title = text(cfg.comboName(k), 20, GOLD, true);
+        TextView title = text(existing ? cfg.name(c) : tr("Add action / combo", "添加动作／组合键"), 20, GOLD, true);
         title.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
         box.addView(title);
         box.addView(rule(RED, 2));
         box.addView(rule(GREEN, 1));
-        box.addView(text(tr("The buttons it presses:", "同时按下的按键"), 14, DIM, false));
+        final long[] mask = {c.combo};
+        final long[] padMask = {c.comboPad};
+        final int[] key = {c.comboKey};
+        final ComboGroup[] group = {c.group};
+        final String[] label = {c.label == null ? "" : c.label};
+        final int[] trigger = {c.hold ? 1 : 0};
 
-        // buttons in rows of eight: tap one to add or remove it
-        final long[] mask = {cfg.combo[k]};
-        final long[] padMask = {cfg.comboPad[k]};
+        String nameTitle = tr("Button name", "按钮名称");
+        TextView nameValue = text("", 16, GOLD, false);
+        Runnable showName = () -> nameValue.setText(label[0].isEmpty() ? tr("Output buttons", "显示输出按键") : label[0]);
+        showName.run();
+        LinearLayout nameRow = rowView(nameTitle, nameValue,
+                tr("The label used in the menu and on the touch button.", "用于设置列表和触屏按钮的名称。"));
+        nameRow.setOnClickListener(v -> new TextPrompt(activity, chinese).show(nameTitle,
+                tr("Leave blank for the default", "留空使用默认名称"), label[0], "", 0, 12, false, false, value -> {
+                    if (value == null) return;
+                    label[0] = value.trim();
+                    showName.run();
+                }));
+        box.addView(nameRow);
+
+        box.addView(text(tr("Output buttons", "输出按键"), 14, DIM, false));
         LinearLayout grid = new LinearLayout(activity);
         grid.setOrientation(LinearLayout.VERTICAL);
         LinearLayout line = null;
@@ -1603,6 +1689,31 @@ final class SettingsMenu {
         }
         box.addView(grid);
 
+        String triggerTitle = tr("Touch trigger", "触屏触发方式");
+        String[] triggers = {tr("Press and release", "按下生效，松手释放"), tr("Tap to lock", "点按锁定")};
+        TextView triggerValue = text(triggers[trigger[0]] + "  ▾", 16, GOLD, false);
+        LinearLayout triggerRow = rowView(triggerTitle, triggerValue,
+                tr("Tap to lock holds the output after you lift your finger. Tap again to release it. This applies to the touch button.",
+                   "点按锁定后，松手仍会保持输出，再点一次释放。此设置用于触屏按钮。"));
+        triggerRow.setOnClickListener(v -> dropDown(triggerTitle, triggers, trigger[0], i -> {
+            trigger[0] = i;
+            triggerValue.setText(triggers[i] + "  ▾");
+        }));
+        box.addView(triggerRow);
+
+        String groupTitle = tr("Group", "所属分组");
+        boolean canMove = cfg.groups.size() > 1;
+        TextView groupValue = text(groupName(group[0]) + (canMove ? "  ▾" : ""), 16, GOLD, false);
+        LinearLayout groupRow = rowView(groupTitle, groupValue,
+                tr("Enabling the group makes its buttons available in-game.", "开启分组后，组内按钮会在游戏中生效。"));
+        if (canMove) {
+            groupRow.setOnClickListener(v -> dropDown(groupTitle, groupNames(), cfg.groups.indexOf(group[0]), i -> {
+                group[0] = cfg.groups.get(i);
+                groupValue.setText(groupName(group[0]) + "  ▾");
+            }));
+        }
+        box.addView(groupRow);
+
         // the controller button that fires it: one of Controls.PAD_TRIGGERS, picked from a drop-down
         final TextView padValue = text("", 16, GOLD, false);
         LinearLayout padRow = rowView(tr("Controller button", "手柄触发键"), padValue,
@@ -1622,21 +1733,43 @@ final class SettingsMenu {
             });
         });
         box.addView(padRow);
-
+        TextView keyValue = text("", 16, GOLD, false);
+        Runnable showKey = () -> keyValue.setText(key[0] == 0 ? tr("None", "无") : Controls.keyName(key[0]));
+        showKey.run();
+        LinearLayout keyRow = rowView(tr("Mapped key", "绑定实体键"), keyValue,
+                tr("Use a controller button or keyboard key to trigger this combo.", "使用手柄或键盘上的单个按键触发组合键。"));
+        keyRow.setOnClickListener(v -> captureKey(label[0].isEmpty() ? title.getText().toString() : label[0], key[0], picked -> {
+            key[0] = picked;
+            showKey.run();
+        }, false));
+        box.addView(keyRow);
         LinearLayout buttons = new LinearLayout(activity);
         buttons.setPadding(0, dp(10), 0, 0);
-        TextView clear = button(tr("Clear", "清除"), false);
+        TextView clear = button(existing ? tr("Delete", "删除") : tr("Cancel", "取消"), false);
         clear.setOnClickListener(v -> {
-            cfg.combo[k] = 0;
-            cfg.comboPad[k] = 0;
             d.dismiss();
-            changed();
-            build();
+            if (existing) {
+                cfg.removeButton(c);
+                changed();
+                build();
+            }
         });
         TextView ok = button(tr("Save", "保存"), true);
         ok.setOnClickListener(v -> {
-            cfg.combo[k] = mask[0];
-            cfg.comboPad[k] = mask[0] == 0 ? 0 : padMask[0];
+            if (mask[0] == 0) {
+                android.widget.Toast.makeText(activity, tr("Choose at least one button.", "请至少选择一个按键。"),
+                        android.widget.Toast.LENGTH_SHORT).show();
+                return;
+            }
+            boolean moved = c.group != group[0];
+            c.group = group[0];
+            c.combo = mask[0];
+            c.comboPad = padMask[0];
+            c.label = label[0].isEmpty() ? null : label[0];
+            c.hold = trigger[0] != 0;
+            if (moved || c.comboKey != key[0]) cfg.bindComboKey(c, key[0]);
+            if (!existing) cfg.controls.add(c);
+            editingGroup = c.group;
             d.dismiss();
             changed();
             build();
@@ -1645,9 +1778,16 @@ final class SettingsMenu {
         half.setMargins(dp(4), 0, dp(4), 0);
         buttons.addView(clear, half);
         buttons.addView(ok, new LinearLayout.LayoutParams(half));
-        box.addView(buttons);
 
-        d.setContentView(box);
+        ScrollView contents = new ScrollView(activity);
+        contents.addView(box);
+        LinearLayout panel = new LinearLayout(activity);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(plate(PANEL, 2, 0));
+        panel.addView(contents, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        buttons.setPadding(dp(16), dp(4), dp(16), dp(12));
+        panel.addView(buttons);
+        d.setContentView(panel);
         Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
