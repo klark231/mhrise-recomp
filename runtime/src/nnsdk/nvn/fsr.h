@@ -7,14 +7,17 @@
 
 namespace nvn::fsr {
 
-void release_if_resized(VkExtent2D output);
-
 // Escala src (vista muestreable, en GENERAL, de tamaño src_extent) a dst, una imagen del swapchain en
 // TRANSFER_DST_OPTIMAL (dst_extent, formato dst_format). false si no puede (formato, recursos, push descriptors): quien
 // llama hace el blit de siempre.
 // viewport: la zona de src (desde 0,0) que se escala; src_extent, el tamaño de la textura entera.
-// dst_extent and dst_offset: the rectangle of dst the picture goes to (the aspect ratio setting, window.cpp).
+// dst_extent and dst_offset: the rectangle of dst the picture goes to (the aspect ratio setting, window.cpp); screen,
+// the whole of dst. It fills all of dst, black around the picture, and leaves it in TRANSFER_DST_OPTIMAL: the caller
+// clears nothing when it returns true.
 bool record(VkCommandBuffer cmd, VkImageView src, VkExtent2D src_extent, VkExtent2D viewport, VkImage dst,
-            VkFormat dst_format, VkExtent2D dst_extent, VkOffset2D dst_offset = {});
+            VkFormat dst_format, VkExtent2D dst_extent, VkOffset2D dst_offset, VkExtent2D screen);
+
+// Before the swapchain is destroyed, with the queue idle (window.cpp): the views and framebuffers of its images go.
+void forget_swapchain();
 
 }  // namespace nvn::fsr

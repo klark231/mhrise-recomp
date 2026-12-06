@@ -26,9 +26,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "nnsdk/ini.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/count_check.h"
-#include "nnsdk/nvn/vertex_fetch.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/objects.h"
@@ -43,11 +43,7 @@ struct ShaderData {
     const void* control;  // sección de control
 };
 
-struct ProgramEntry {
-    nvn::Program program;
-    bool referenced = false;  // a recorded bind can now read program.stages under the executor lock
-};
-nvn::Objects<ProgramEntry> g_programs;
+nvn::Objects<nvn::Program> g_programs;
 std::atomic<int> g_translated{0}, g_failed{0};
 // DEPURACIÓN: huellas distintas traducidas. Si son muchas menos que las traducciones, el juego crea varios programas con
 // el mismo código y cada uno se traduce (2,5-4 ms en NvnSubmit) y lleva sus propias pipelines (ver translate_stage).
@@ -63,23 +59,33 @@ std::atomic<int64_t> g_opt_us{0};
 thread_local bool t_prefetch = false;
 // translate_or_queue: only from the SPIR-V cache (translate_stage gives up on a miss, saying so in t_cache_missed)
 thread_local bool t_cache_only = false, t_cache_missed = false;
+// The shader warm-up's thread (warmup_loop): its translations aren't logged one by one
+thread_local bool t_warm = false;
 
 // Cambia si cambia lo que entra en la clave de la caché (translation_key) o cómo se usa lo traducido.
 // 2: Options::optimize_stages (spirv-opt).
-// 3: butterflies by 1..3 in pixel shaders become quad swaps (runtime/eden: EmitShuffleButterfly).
+// 3: butterflies by 1..3 in pixel shaders become quad swaps (tools/patches/eden-quad-butterfly.patch).
 // 4: Options::warp_barriers.
 // 5: those quad swaps also where the other subgroup operations are off (ARM's driver).
 constexpr uint32_t kKeyVersion = 5;
 
 // <datos>/spirv.bin: se empieza a leer con el primer programa del juego, bastante antes de su primer draw.
 // <datos>/no_spirv_cache al arrancar: sin fichero (y, en vivo, sin buscar ni guardar: se traduce todo como antes).
+void start_warmup();  // (the shader warm-up, below)
+
 void open_spirv_cache() {
     static std::once_flag once;
     std::call_once(once, [] {
         if (NVN_FLAG("no_spirv_cache")) return;
         const char* data = getenv("NIER_DATA");
-        nvn::spirv_cache::global().open(std::string(data ? data : "/sdcard/NieR") + "/spirv.bin", NVN_TRADUCTOR_HUELLA);
+        const std::string dir = data ? data : "/sdcard/NieR";
+        nvn::spirv_cache::global().open(dir + "/spirv.bin", NVN_TRADUCTOR_HUELLA);
+        start_warmup();
     });
+}
+
+void cache_insert(const nvn::spirv_cache::Key& key, const nvnshader::Translated& t) {
+    nvn::spirv_cache::global().insert(key, t);
 }
 
 // Copia hasta size bytes sin caerse si la memoria se acaba antes (devuelve lo copiado).
@@ -205,7 +211,7 @@ uint32_t spirv_opt_stages() {
 
 // Lo que hizo spirv-opt con una traducción recién hecha (las de la caché no lo dicen): cuenta, y una línea por huella.
 void note_spirv_opt(uint64_t print, const nvnshader::Translated& t) {
-    if (!t.spirv_opt) return;
+    if (!t.spirv_opt || t_warm) return;  // (the warm-up has its own lines)
     (t.spirv_opt > 0 ? g_opt_done : g_opt_failed)++;
     g_opt_us += t.spirv_opt_us;
     static std::mutex m;
@@ -257,6 +263,39 @@ int uniform_barrier_entry(uint64_t print) {
 // Clave de la caché: todo lo que decide la traducción. El código hasta sus constantes (lo que hay tras ellas no es del
 // programa), las constantes que se le dan (c1), las opciones (las del dispositivo y los interruptores incluidos) y las
 // listas y variables de depuración que la cambian. Sin sección de control no se sabe dónde acaba el código: sin clave.
+// Texture handles each shader reads from places the game binds to integer formats (nvnshader::Options::integer_handles),
+// as the executor sees them (note_integer_texture). Kept in <data>/integer_textures.txt, one "print cbuf offset" in hex
+// per line, so the next start translates those shaders with them.
+std::mutex g_integer_mutex;
+std::unordered_map<uint64_t, std::vector<uint32_t>> g_integer_handles;
+bool g_integer_loaded = false;
+
+std::string integer_file() { return nnsdk::ini::data_dir() + "/integer_textures.txt"; }
+
+void load_integer_handles() {  // (with g_integer_mutex held)
+    if (g_integer_loaded) return;
+    g_integer_loaded = true;
+    FILE* f = fopen(integer_file().c_str(), "r");
+    if (!f) return;
+    unsigned long long print;
+    unsigned index, offset;
+    size_t n = 0;
+    while (fscanf(f, "%llx %x %x", &print, &index, &offset) == 3) {
+        std::vector<uint32_t>& list = g_integer_handles[print];
+        const uint32_t at = index << 16 | (offset & 0xffff);
+        if (std::find(list.begin(), list.end(), at) == list.end()) list.push_back(at), n++;
+    }
+    fclose(f);
+    NVN_LOG("integer textures: %zu handles in %zu shaders\n", n, g_integer_handles.size());
+}
+
+std::vector<uint32_t> integer_handles(uint64_t print) {
+    std::lock_guard lock(g_integer_mutex);
+    load_integer_handles();
+    auto it = g_integer_handles.find(print);
+    return it == g_integer_handles.end() ? std::vector<uint32_t>{} : it->second;
+}
+
 bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshader::Options& o, bool keep_barriers,
                      nvn::spirv_cache::Key& key) {
     const size_t n = code_length(stage);
@@ -283,9 +322,13 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     h.u32(o.subgroup_operations);
     h.u32(o.broken_subgroup_shuffle);
     h.u32(o.broken_unreachable);
-    if (o.broken_pack_half) h.u32(0x48414C34);  // (only where it's on; 3: F2F.F16.F32 through it too; 4: the point size)
+    if (o.broken_pack_half) h.u32(0x48414C34);  // (only where it's on; 4: integer packing, F2F.F16.F32 and the point size)
     if (o.demote_reorder) h.u32(0x44454D4F);  // (only where it's on: other GPUs keep their keys)
     if (o.warp_barriers) h.u32(0x57415250);  // (only where it's on: other GPUs keep their keys)
+    if (o.integer_handles_count) {  // (only shaders with some: the rest keep their keys)
+        h.u32(0x494E5448);
+        for (uint32_t k = 0; k < o.integer_handles_count; k++) h.u32(o.integer_handles[k]);
+    }
     if (!o.multi_viewport) h.u32(0x4D56);  // (solo sin multiViewport: las claves de siempre no cambian)
     h.u32(o.shared_to_local);
     h.u32(o.optimize_stages);
@@ -321,6 +364,9 @@ bool qualcomm_7xx_stock() {
     }();
     return yes;
 }
+
+// A compute's spirv-opt translation, to the background thread (defined with it, below)
+void queue_optimized(const nvn::ProgramStage& stage, const nvn::spirv_cache::Key& opt_key);
 
 // safe: el nivel de traducción prudente (nvn::safe_variant; 0, la de siempre). input_types: los de los atributos de un
 // vertex shader (nvnshader::Options; nvn::vertex_variant)
@@ -364,6 +410,9 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     const bool compute = magic == nvnshader::kNvnComputeCodeMagic;
     const uint64_t print = code_print(out, bound);
     out.print = print;
+    const std::vector<uint32_t> integers = integer_handles(print);
+    options.integer_handles = integers.data();
+    options.integer_handles_count = static_cast<uint32_t>(integers.size());
     {
         std::lock_guard lock(g_prints_mutex);
         g_prints.insert(print);
@@ -398,8 +447,10 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
             return driver.driverID == VK_DRIVER_ID_MESA_PANVK;
         }();
         // El driver de ARM sin draw-indirect-count (Dimensity 720): sin ellas el culling de la GPU da cuentas malas y,
-        // con exact draw counts, faltaba el suelo; con ellas salía bien. Ahí también por defecto.
-        const bool old_arm = !c->draw_indexed_indirect_count && c->props.vendorID == 0x13B5;
+        // con exact draw counts, faltaba el suelo; con ellas salía bien. That culling is off on Mali now (game_tweaks.cpp),
+        // and with them that driver lit scenes by their glowing parts only (the forward pass's light lists came out
+        // empty): so there they come with the culling only, when gpu_occlusion turns it back on.
+        const bool old_arm = !c->draw_indexed_indirect_count && c->props.vendorID == 0x13B5 && NVN_FLAG("gpu_occlusion");
         const bool short_ok = NVN_FLAG("short_subgroups") || ((panvk || old_arm) && !NVN_FLAG("no_short_subgroups"));
         if (options.subgroup_size < 32 && !short_ok) {
             static bool logged = false;
@@ -471,6 +522,25 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     const bool keep = barrier_entry >= 0 || listed_in("keep_barrier", print);
     out.uniform_barrier_entry = static_cast<int8_t>(barrier_entry);
     open_spirv_cache();
+    // A new compute where every compute goes through spirv-opt (Qualcomm's driver: spirv_opt_stages) and its optimized
+    // translation isn't in the cache yet: the plain one now and spirv-opt on the background thread (queue_optimized,
+    // swapped in by take_optimized), as for the ones with a BRX on Mesa. In NvnSubmit it froze the game for 3.9 s in a
+    // hunt: two skinning computes of 105000 and 116000 words, 1.1 and 1.3 s each in spirv-opt, then their pipelines.
+    // Until the swap the driver gets the flag-based flow it may compile wrong (the face skinning, see spirv_opt_stages),
+    // a moment the first time only. <data>/sync_spirv_opt (live): in NvnSubmit, as before.
+    constexpr uint32_t kComputeBit = 1u << static_cast<uint32_t>(nvnshader::Stage::Compute);
+    const bool live_compute = !t_prefetch && !t_cache_only &&
+                              (compute || (magic != nvnshader::kNvnCodeMagic && options.compute_hint));
+    nvn::spirv_cache::Key optimized_key;
+    bool optimize_later = false;
+    if (live_compute && safe == 0 && (options.optimize_stages & kComputeBit) && barrier_entry < 0 && !NVN_FLAG("sync_spirv_opt") &&
+        !NVN_FLAG("no_spirv_cache") && translation_key(out, bound, options, keep, optimized_key)) {
+        nvnshader::Translated found;
+        if (!nvn::spirv_cache::global().find(optimized_key, found)) {
+            options.optimize_stages &= ~kComputeBit;
+            optimize_later = true;
+        }
+    }
     nvn::spirv_cache::Key key, stripped_key;
     const bool cacheable = !NVN_FLAG("no_spirv_cache") && translation_key(out, bound, options, keep, key);
     // La clave de la traducción sin barreras: la que se guarda de las de la lista y la que queda si con ellas no se puede.
@@ -514,7 +584,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
                     if (barrier_entry >= 0) {
                         stripped = std::move(out.shader);
                         have_stripped = true;
-                        if (stripped_cacheable) nvn::spirv_cache::global().insert(stripped_key, stripped);
+                        if (stripped_cacheable) cache_insert(stripped_key, stripped);
                     }
                     out.shader = std::move(kept);
                     barriers_kept = true;
@@ -528,7 +598,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
             barriers_kept = true;  // no tenía: con o sin keep es la misma
         }
         if (ok && final_key) {
-            nvn::spirv_cache::global().insert(*final_key, out.shader);
+            cache_insert(*final_key, out.shader);
             out.cache_key = *final_key;
             // On the Mali drivers whose compiler aborts the game on some vertex stages, a new one is on disk before
             // its pipeline is built (the writer thread would lose it to the abort): spirv.bin then has the culprit.
@@ -552,11 +622,20 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         const bool opt_cacheable = cacheable && translation_key(out, bound, opt, barriers_kept && keep, opt_key);
         nvnshader::Translated optimized;
         bool got = opt_cacheable && nvn::spirv_cache::global().find(opt_key, optimized);
-        if (!got) {
+        // A new compute: spirv-opt on its own thread, and the plain translation meanwhile. On the executor it stopped the
+        // game for seconds (a 200000-word one, 3.1 s on an A725 with Turnip; 6.7 s in one submit with the rest), and an
+        // online hunt took that for a lost connection and closed the session. The first dispatches use the flag-based
+        // flow the driver may get wrong (see spirv_opt_stages), for a moment. <data>/sync_spirv_opt (live): as before.
+        const bool defer = !got && out.shader.stage == nvnshader::Stage::Compute && !t_prefetch && opt_cacheable &&
+                           (out.cache_key.a | out.cache_key.b) != 0 && barrier_entry < 0 && !NVN_FLAG("sync_spirv_opt");
+        if (defer) {
+            queue_optimized(out, opt_key);
+            out.optimize_pending = true;
+        } else if (!got) {
             got = nvnshader::translate(reinterpret_cast<const uint8_t*>(out.code), bound, opt, optimized);
             if (got) {
                 note_spirv_opt(print, optimized);
-                if (opt_cacheable) nvn::spirv_cache::global().insert(opt_key, optimized);
+                if (opt_cacheable) cache_insert(opt_key, optimized);
             }
         }
         if (got && optimized.resources.size() == out.shader.resources.size()) {
@@ -567,6 +646,18 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
                 NVN_LOG("shader %016llx (%s) with BRX: run through spirv-opt\n", static_cast<unsigned long long>(print),
                         nvnshader::stage_name(out.shader.stage));
         }
+    }
+    // (A compute with a BRX was queued just above, by the same key)
+    if (optimize_later && ok && !out.optimize_pending && out.shader.stage == nvnshader::Stage::Compute &&
+        (out.cache_key.a | out.cache_key.b) != 0) {
+        queue_optimized(out, optimized_key);
+        out.optimize_pending = true;
+    }
+    if (out.optimize_pending) {
+        static std::atomic<int> logged{0};
+        if (logged++ < 16)
+            NVN_LOG("shader %016llx (compute): plain translation for now, spirv-opt in the background\n",
+                    static_cast<unsigned long long>(print));
     }
     // Reemplazo: <datos>/spirv_reemplazo/<huella>.spv, el mismo SPIR-V (mismos recursos y bindings) pasado por spirv-opt
     // fuera. El driver de Qualcomm compila mal el flujo con banderas que deja Eden al deshacer un BRX en el skinning de la
@@ -597,7 +688,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
             plain.keep_conditional_barriers = false;
             have_stripped = nvnshader::translate(reinterpret_cast<const uint8_t*>(out.code), bound, plain, stripped) &&
                             stripped.resources.size() == out.shader.resources.size();
-            if (have_stripped && stripped_cacheable) nvn::spirv_cache::global().insert(stripped_key, stripped);
+            if (have_stripped && stripped_cacheable) cache_insert(stripped_key, stripped);
         }
     }
     if (ok && barrier_entry >= 0)
@@ -678,13 +769,22 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
 
 }  // namespace
 
-nvn::Program* nvn::find_program(const void* program) {
-    Program* result = nullptr;
-    g_programs.visit(program, [&](ProgramEntry& entry) {
-        entry.referenced = true;
-        result = &entry.program;
-    });
-    return result;
+nvn::Program* nvn::find_program(const void* program) { return g_programs.get(program); }
+
+bool nvn::note_integer_texture(uint64_t print, uint32_t cbuf_index, uint32_t cbuf_offset) {
+    const uint32_t at = cbuf_index << 16 | (cbuf_offset & 0xffff);
+    std::lock_guard lock(g_integer_mutex);
+    load_integer_handles();
+    std::vector<uint32_t>& list = g_integer_handles[print];
+    if (std::find(list.begin(), list.end(), at) != list.end()) return false;
+    list.push_back(at);
+    if (FILE* f = fopen(integer_file().c_str(), "a")) {
+        fprintf(f, "%016llx %x %x\n", static_cast<unsigned long long>(print), cbuf_index, cbuf_offset);
+        fclose(f);
+    }
+    NVN_LOG("shader %016llx: c%u[0x%x] is an integer texture, translated as one from the next start\n",
+            static_cast<unsigned long long>(print), cbuf_index, cbuf_offset);
+    return true;
 }
 
 namespace {
@@ -846,47 +946,198 @@ void prefetch(uint64_t code, const void* control) {
     g_prefetch_cv.notify_one();
 }
 
+// --- Shader warm-up ---
+// The compute shaders the game first uses in the middle of a hunt stopped it for seconds there: spirv-opt (1.1-1.3 s for
+// each of two skinning computes of 62 KB) and their pipelines, 3.9 s in all. They are all in the game's SDF files, and
+// tools/rise_shader_pack.py collects them into <data>/rise_shaders.pack (3641 different ones, 55 MB). With that file
+// there, this thread translates them one by one into the SPIR-V cache (spirv.bin, read from the file as needed: about
+// 200 MB more of it), the biggest first, as the game would, so the first use only reads the result. The prints it has
+// done go in <data>/spirv_warm.done, so a new session carries on where the last one stopped and, once all are done,
+// does nothing.
+// One thread on the small cores, at the lowest priority, a short pause between shaders and none while the system has
+// less than 1.5 GB free (2 GB for the biggest, whose spirv-opt takes hundreds of MB). Computes under 8 KB (30 ms each)
+// are left out; <data>/warmup_all takes them too. <data>/no_shader_warmup (live) pauses it.
+constexpr uint32_t kPackControl = 0x880;
+constexpr uint32_t kWarmMin = 8 * 1024;
+
+struct PackShader {
+    uint64_t print, offset;  // offset: its control section in the pack
+    uint32_t stage, size;
+};
+
+void warmup_loop(std::string dir) {
+    pthread_setname_np(pthread_self(), "ShaderWarmup");
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
+    nvn::pin_background_thread();
+    t_prefetch = true;  // (failures are not counted or dumped)
+    t_warm = true;
+    std::this_thread::sleep_for(std::chrono::seconds(60));  // after the start, which loads plenty of its own
+    FILE* pack = fopen((dir + "/rise_shaders.pack").c_str(), "rb");
+    if (!pack) return;
+    char magic[4] = {};
+    uint32_t version = 0, count = 0;
+    if (fread(magic, 4, 1, pack) != 1 || memcmp(magic, "RSPK", 4) != 0 || fread(&version, 4, 1, pack) != 1 ||
+        fread(&count, 4, 1, pack) != 1 || version != 1) {
+        NVN_LOG("shader warm-up: rise_shaders.pack isn't a pack this runtime reads\n");
+        fclose(pack);
+        return;
+    }
+    // What earlier sessions did. An empty cache (first time, or another translator emptied it) starts the list over.
+    const std::string done_path = dir + "/spirv_warm.done";
+    std::unordered_set<uint64_t> done;
+    nvn::spirv_cache::global().wait_loaded(std::chrono::seconds(30));
+    if (nvn::spirv_cache::global().stats().loaded == 0) {
+        unlink(done_path.c_str());
+    } else if (FILE* f = fopen(done_path.c_str(), "rb")) {
+        uint64_t p;
+        while (fread(&p, 8, 1, f) == 1) done.insert(p);
+        fclose(f);
+    }
+    const bool all = NVN_FLAG("warmup_all");
+    std::vector<PackShader> todo;
+    uint64_t at = 12;
+    for (uint32_t k = 0; k < count; k++) {
+        PackShader s{};
+        if (fseeko(pack, static_cast<off_t>(at), SEEK_SET) != 0 || fread(&s.print, 8, 1, pack) != 1 ||
+            fread(&s.stage, 4, 1, pack) != 1 || fread(&s.size, 4, 1, pack) != 1)
+            break;
+        s.offset = at + 16;
+        at = s.offset + kPackControl + s.size;
+        if (s.stage == 5 && (all || s.size >= kWarmMin) && !done.count(s.print)) todo.push_back(s);
+    }
+    if (todo.empty()) {
+        fclose(pack);
+        return;
+    }
+    std::sort(todo.begin(), todo.end(), [](const PackShader& a, const PackShader& b) { return a.size > b.size; });
+    NVN_LOG("shader warm-up: %zu compute shaders to build from rise_shaders.pack (%zu done before)\n", todo.size(),
+            done.size());
+    FILE* done_file = fopen(done_path.c_str(), "ab");
+    const auto start = std::chrono::steady_clock::now();
+    size_t built = 0, failed = 0;
+    std::vector<uint8_t> control(kPackControl), code;
+    for (size_t k = 0; k < todo.size(); k++) {
+        const PackShader& s = todo[k];
+        while (NVN_FLAG("no_shader_warmup") || available_mb() < (s.size > 128 * 1024 ? 2048 : 1536))
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+        code.assign(s.size + 0x1000, 0);  // (and the 4 KB past the end a snapshot of the game's memory has)
+        if (fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) != 0 || fread(control.data(), kPackControl, 1, pack) != 1 ||
+            (s.size && fread(code.data(), s.size, 1, pack) != 1))
+            break;
+        nvn::ProgramStage stage;
+        stage.code = reinterpret_cast<uint64_t>(code.data());
+        stage.control = control.data();
+        set_stage_constants(stage);
+        const bool ok = translate_stage(stage, ~0ull, 0, code.size()) && stage.print == s.print;
+        const VkDevice device = nvn::vk()->device;
+        if (stage.module) vkDestroyShaderModule(device, stage.module, nullptr);
+        if (stage.stripped_module) vkDestroyShaderModule(device, stage.stripped_module, nullptr);
+        (ok ? built : failed)++;
+        if (done_file) {
+            fwrite(&s.print, 8, 1, done_file);
+            fflush(done_file);
+        }
+        if ((k + 1) % 100 == 0 || k + 1 == todo.size())
+            NVN_LOG("shader warm-up: %zu/%zu (%zu failed), %.0f s, spirv.bin %llu MB\n", k + 1, todo.size(), failed,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+                    static_cast<unsigned long long>(nvn::spirv_cache::global().stats().file_bytes >> 20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (done_file) fclose(done_file);
+    fclose(pack);
+}
+
+void start_warmup() {
+    if (NVN_FLAG("no_spirv_cache")) return;
+    const char* data = getenv("NIER_DATA");
+    const std::string dir = data ? data : "/sdcard/NieR";
+    if (access((dir + "/rise_shaders.pack").c_str(), R_OK) != 0) return;
+    std::thread(warmup_loop, dir).detach();  // lives as long as the process
+}
+
 // --- Graphics shaders translated in the background ---
 // A graphics stage not in the SPIR-V cache yet was translated in NvnSubmit, with the frame stopped: 2-4 ms each, and a
 // monster or an area brings 15 at once (half a second of freeze on an A725). Now a thread translates a copy of it into
 // the cache (as the preload does) and the draws that use it wait, a few frames at most: the effect shows a little late
 // the first time instead of the game stopping. Compute shaders still translate here (a dispatch can't wait: its results
 // would be missing). <data>/no_async_shaders (live): all in NvnSubmit, as before.
+// The same thread runs the spirv-opt pass of new compute shaders (queue_optimized), by their plain translation's key.
 struct AsyncShader {
     int state = 0;  // 1 queued or translating, 2 done (in the cache), 3 failed
 };
+struct AsyncJob {
+    uint64_t id;
+    uint64_t code;
+    const void* control;
+    bool optimize = false;  // a compute's spirv-opt
+    nvn::spirv_cache::Key plain;  // (its plain translation's key, in g_optimized)
+};
+struct Optimized {
+    nvn::spirv_cache::Key opt_key;
+    int state = 1;  // as AsyncShader
+};
 std::mutex g_async_mutex;
 std::condition_variable g_async_cv;
-std::deque<std::pair<uint64_t, std::pair<uint64_t, const void*>>> g_async_queue;  // (id, (code, control))
+std::deque<AsyncJob> g_async_queue;
 std::unordered_map<uint64_t, AsyncShader> g_async;
+std::unordered_map<nvn::spirv_cache::Key, Optimized, nvn::spirv_cache::KeyHash> g_optimized;  // by the plain key
+std::atomic<int> g_optimized_late{0};
+
+void start_async_thread();  // (with g_async_mutex held)
 
 void async_shader_loop() {
     pthread_setname_np(pthread_self(), "ShaderAsync");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);
     t_prefetch = true;  // (its failures aren't counted or dumped: the executor translates those itself)
     for (;;) {
-        std::pair<uint64_t, std::pair<uint64_t, const void*>> job;
+        AsyncJob job;
+        nvn::spirv_cache::Key opt_key;
         {
             std::unique_lock lock(g_async_mutex);
             g_async_cv.wait(lock, [] { return !g_async_queue.empty(); });
             job = g_async_queue.front();
             g_async_queue.pop_front();
+            if (job.optimize) opt_key = g_optimized[job.plain].opt_key;
         }
         bool ok = false;
         Snapshot snap;
-        if (take_snapshot(job.second.first, job.second.second, snap) && known_stage(snap) && !compute_snapshot(snap)) {
+        if (take_snapshot(job.code, job.control, snap) && known_stage(snap) && compute_snapshot(snap) == job.optimize) {
             nvn::ProgramStage stage;
             stage.code = reinterpret_cast<uint64_t>(snap.code.data());
             stage.control = snap.control.data();
             set_stage_constants(stage);
+            // (a compute comes back from the cache plain and goes through spirv-opt here, as on the executor before)
             ok = translate_stage(stage, ~0ull, 0, snap.code.size());
+            if (job.optimize) {
+                ok = ok && stage.cache_key == opt_key;
+                if (ok) nvn::prefetch_compute_pipeline(stage);  // its pipeline too, if the warm-up thread is running
+            }
             const VkDevice device = nvn::vk()->device;
             if (stage.module) vkDestroyShaderModule(device, stage.module, nullptr);
             if (stage.stripped_module) vkDestroyShaderModule(device, stage.stripped_module, nullptr);
         }
         std::lock_guard lock(g_async_mutex);
-        g_async[job.first].state = ok ? 2 : 3;
+        if (!job.optimize) g_async[job.id].state = ok ? 2 : 3;
+        else g_optimized[job.plain].state = ok ? 2 : 3;
     }
+}
+
+void start_async_thread() {
+    static bool started = false;
+    if (!started) {
+        started = true;
+        std::thread(async_shader_loop).detach();  // lives as long as the process
+    }
+}
+
+void queue_optimized(const nvn::ProgramStage& stage, const nvn::spirv_cache::Key& opt_key) {
+    {
+        std::lock_guard lock(g_async_mutex);
+        if (!g_optimized.emplace(stage.cache_key, Optimized{opt_key}).second) return;  // another program with it
+        start_async_thread();
+        g_async_queue.push_back({0, stage.code, stage.control, true, stage.cache_key});
+    }
+    g_async_cv.notify_one();
 }
 
 }  // namespace
@@ -920,13 +1171,9 @@ int nvn::translate_or_queue(ProgramStage& stage) {
     if (!t_cache_missed || state != 0) return ensure_translated(stage), 0;
     {
         std::lock_guard lock(g_async_mutex);
-        static bool started = false;
-        if (!started) {
-            started = true;
-            std::thread(async_shader_loop).detach();  // lives as long as the process
-        }
+        start_async_thread();
         g_async[id].state = 1;
-        g_async_queue.emplace_back(id, std::make_pair(stage.code, stage.control));
+        g_async_queue.push_back({id, stage.code, stage.control});
     }
     g_async_cv.notify_one();
     return 1;
@@ -939,6 +1186,33 @@ bool nvn::ensure_translated(ProgramStage& stage) {
         translate_stage(stage);
     }
     return stage.module != VK_NULL_HANDLE;
+}
+
+void nvn::take_optimized(ProgramStage& stage) {
+    nvn::spirv_cache::Key opt_key;
+    {
+        std::lock_guard lock(g_async_mutex);
+        const auto it = g_optimized.find(stage.cache_key);
+        if (it != g_optimized.end() && it->second.state == 1) return;  // not yet
+        stage.optimize_pending = false;
+        if (it == g_optimized.end() || it->second.state != 2) return;  // failed: it keeps the plain one
+        opt_key = it->second.opt_key;
+    }
+    nvnshader::Translated optimized;
+    if (!nvn::spirv_cache::global().find(opt_key, optimized) || optimized.resources.size() != stage.shader.resources.size())
+        return;
+    VkShaderModule module = VK_NULL_HANDLE;
+    nvn::VkContext* c = nvn::vk();
+    if (nvn::create_shader_module(c->device, optimized.spirv, &module) != VK_SUCCESS) return;
+    // (pipelines already made with the plain module don't need it; the new spirv_id gives this one its own)
+    if (stage.module) vkDestroyShaderModule(c->device, stage.module, nullptr);
+    stage.module = module;
+    stage.shader = std::move(optimized);
+    stage.cache_key = opt_key;
+    stage.spirv_id = nvn::spirv_identity(stage.shader);
+    if (g_optimized_late++ < 16)
+        NVN_LOG("shader %016llx (compute): spirv-opt done in the background, swapped in\n",
+                static_cast<unsigned long long>(stage.print));
 }
 
 bool nvn::use_stripped_module(const ProgramStage& stage) {
@@ -963,6 +1237,7 @@ nvn::ProgramStage::Variant nvn::geometry_variant(ProgramStage& stage, uint64_t p
     ProgramStage::Variant v;
     if (translate_stage(variant, previous_stores, input_topology)) {
         v.module = variant.module;
+        v.spirv_id = variant.spirv_id;
         v.cache_key = variant.cache_key;
     }
     return stage.variants[key] = v;
@@ -998,28 +1273,27 @@ int nvn::tess_domain(const ProgramStage& control) {
 
 nvn::ProgramStage::Variant nvn::vertex_variant(ProgramStage& stage, uint64_t input_types) {
     if (auto it = stage.variants.find(input_types); it != stage.variants.end()) return it->second;
+    ProgramStage variant;
+    variant.code = stage.code;
+    variant.control = stage.control;
+    variant.constants = stage.constants;
+    variant.constants_size = stage.constants_size;
+    variant.count_check = stage.count_check;
     ProgramStage::Variant v;
-    static const bool translate_typed = NVN_FLAG("int_attribs") || (!NVN_FLAG("no_int_attribs") && vk()->props.vendorID != 0x5143);
-    if (translate_typed && stage.code && stage.control) {
-        ProgramStage variant;
-        variant.code = stage.code;
-        variant.control = stage.control;
-        variant.constants = stage.constants;
-        variant.constants_size = stage.constants_size;
-        variant.count_check = stage.count_check;
-        if (translate_stage(variant, ~0ull, 0, 0, 0, input_types) && variant.shader.resources.size() == stage.shader.resources.size()) {
-            v = {variant.module, variant.cache_key};
-        } else {
-            if (variant.module) vkDestroyShaderModule(vk()->device, variant.module, nullptr);
-            NVN_LOG("vertex %016llx: typed translation unavailable, specializing the base interface\n",
-                    static_cast<unsigned long long>(stage.print));
+    // (los mismos recursos, o el layout no valdría; con otros tipos solo cambian las entradas)
+    if (translate_stage(variant, ~0ull, 0, 0, 0, input_types)) {
+        if (variant.shader.resources.size() == stage.shader.resources.size()) {
+            v.module = variant.module;
+            v.spirv_id = variant.spirv_id;
+            v.cache_key = variant.cache_key;
+        } else if (variant.module) {
+            vkDestroyShaderModule(nvn::vk()->device, variant.module, nullptr);
         }
     }
-    if (!v.module) {
-        if (create_fetch_module(vk()->device, stage.shader.spirv, input_types, &v.module) != VK_SUCCESS) return {};
-        // The record stores the source module; the pipeline's vertex layout specializes it on replay.
-        v.cache_key = stage.cache_key;
-    }
+    static int logged = 0;
+    if (logged++ < 8)
+        NVN_LOG("vertex %016llx with integer attributes (types 0x%llx): variant%s\n", static_cast<unsigned long long>(stage.print),
+                static_cast<unsigned long long>(input_types), v.module ? "" : " (failed: using the plain one)");
     return stage.variants[input_types] = v;
 }
 
@@ -1037,6 +1311,7 @@ nvn::ProgramStage::Variant nvn::safe_variant(ProgramStage& stage, uint64_t previ
     if (translate_stage(variant, previous_stores, 0, 0, level, input_types)) {
         if (variant.shader.resources.size() == stage.shader.resources.size()) {
             v.module = variant.module;
+            v.spirv_id = variant.spirv_id;
             v.cache_key = variant.cache_key;
         } else if (variant.module) {
             vkDestroyShaderModule(nvn::vk()->device, variant.module, nullptr);
@@ -1148,15 +1423,6 @@ VkResult nvn::create_shader_module(VkDevice device, const std::vector<uint32_t>&
     return vkCreateShaderModule(device, &info, nullptr, module);
 }
 
-VkResult nvn::create_fetch_module(VkDevice device, const std::vector<uint32_t>& spirv, uint64_t types, VkShaderModule* module) {
-    std::vector<uint32_t> specialized;
-    if (!specialize_vertex_fetch(spirv, types, specialized)) {
-        NVN_LOG("incompatible SPIR-V vertex interface for fetch types %016llx\n", static_cast<unsigned long long>(types));
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    return create_shader_module(device, specialized.empty() ? spirv : specialized, module);
-}
-
 uint64_t nvn::spirv_identity(const nvnshader::Translated& t) {
     uint64_t h = 0x84222325cbf29ce4ULL;
     auto mix = [&h](uint64_t w) {
@@ -1196,39 +1462,6 @@ void nvn::dump_stage_code(const ProgramStage& stage, const std::string& name) {
     if (stage.control) dump_code(reinterpret_cast<uint64_t>(stage.control), name + "_ctrl");
 }
 
-namespace {
-std::mutex g_retired_mutex;
-std::vector<VkShaderModule> g_retired;
-}  // namespace
-
-void nvn::retire_shader_module(VkShaderModule module) {
-    if (!module) return;
-    std::lock_guard lock(g_retired_mutex);
-    g_retired.push_back(module);
-}
-
-void nvn::destroy_retired_modules() {
-    std::vector<VkShaderModule> modules;
-    {
-        std::lock_guard lock(g_retired_mutex);
-        modules.swap(g_retired);
-    }
-    for (VkShaderModule m : modules) vkDestroyShaderModule(vk()->device, m, nullptr);
-}
-
-// (Since the merge these went straight to vkDestroyShaderModule, with a pipeline worker possibly compiling from them:
-// a use-after-free in the driver, which on an Adreno 732 segfaulted inside Qualcomm's compiler on PipelinesAsync)
-static void release_program_stages(nvn::Program& program) {
-    auto release = [](VkShaderModule module) { nvn::retire_shader_module(module); };
-    for (const auto& stage : program.stages) {
-        release(stage.module);
-        release(stage.stripped_module);
-        for (const auto& entry : stage.variants) release(entry.second.module);
-        for (const auto& entry : stage.safe_variants) release(entry.second.module);
-    }
-    program.stages.clear();
-}
-
 extern "C" {
 
 nvn::Boolean nvnProgramInitialize(void* program, void*) {
@@ -1237,33 +1470,31 @@ nvn::Boolean nvnProgramInitialize(void* program, void*) {
     return 1;
 }
 void nvnProgramFinalize(void* program) {
-    std::lock_guard lock(nvn::executor_mutex());
-    if (auto entry = g_programs.take(program)) release_program_stages(entry->program);
+    if (nvn::Program* p = g_programs.get(program))
+        for (nvn::ProgramStage& s : p->stages) {
+            if (s.module) vkDestroyShaderModule(nvn::vk()->device, s.module, nullptr);
+            if (s.stripped_module) vkDestroyShaderModule(nvn::vk()->device, s.stripped_module, nullptr);
+        }
+    g_programs.destroy(program);
 }
 
 nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* stages) {
-    if (count < 0 || (count && !stages)) return 0;
-    static std::atomic<uint64_t> serial{0};
-    auto install = [&](ProgramEntry& entry) {
-        entry.program.stages.resize(count);
-        for (int k = 0; k < count; ++k) {
-            entry.program.stages[k].code = stages[k].code;
-            entry.program.stages[k].control = stages[k].control;
-        }
-        entry.program.generation = ++serial;
-    };
-    bool installed = false;
-    if (!g_programs.visit(program, [&](ProgramEntry& entry) {
-        if (!entry.referenced) { install(entry); installed = true; }
-    })) return 0;
-    if (!installed) {
-        std::lock_guard lock(nvn::executor_mutex());
-        auto* entry = g_programs.get(program);
-        if (!entry) return 0;
-        release_program_stages(entry->program);
-        install(*entry);
+    nvn::Program* p = g_programs.get(program);
+    if (!p) return 0;
+    for (nvn::ProgramStage& s : p->stages) {
+        if (s.module) vkDestroyShaderModule(nvn::vk()->device, s.module, nullptr);
+        if (s.stripped_module) vkDestroyShaderModule(nvn::vk()->device, s.stripped_module, nullptr);
     }
-    for (int k = 0; k < count; ++k) prefetch(stages[k].code, stages[k].control);
+    p->stages.clear();
+    p->stages.resize(count);
+    // Solo se apunta la dirección: el juego puede terminar de escribir el código después (NVN lo lee
+    // al dibujar), así que la etapa es del executor la primera vez que se enlaza; la precarga la deja traducida antes.
+    for (int k = 0; k < count; k++) p->stages[k].code = stages[k].code, p->stages[k].control = stages[k].control;
+    for (int k = 0; k < count; k++) prefetch(stages[k].code, stages[k].control);  // traducidas antes del primer draw
+    // Única en toda la ejecución: un Program nuevo puede reutilizar la memoria de otro ya finalizado, y las
+    // cachés del ejecutor (pipelines, layouts, sets) van por (ProgramStage*, generación).
+    static std::atomic<uint64_t> serial{0};
+    p->generation = ++serial;
     return 1;
 }
 void nvnProgramSetDebugLabel(void*, const char*) {}

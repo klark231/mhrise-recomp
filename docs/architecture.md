@@ -115,7 +115,7 @@ The game's buffers are its own memory, and the GPU can't read that memory direct
    and `kKeyVersion` in `program.cpp`. **Bump `kKeyVersion` whenever a change alters the SPIR-V produced**, or old
    cached translations keep being used. A graphics stage missing from the cache is translated on a background thread
    (`translate_or_queue`); the draws that need it are skipped until it's ready, instead of the game freezing on it.
-   Compute shaders are still translated where they're used. `no_async_shaders` turns this off.
+   Compute shaders are still translated where they're used. The spirv-opt pass of a new compute shader (every one on Qualcomm's driver, the ones with a switch elsewhere) runs on that thread, though: the plain translation is used until it's done (`sync_spirv_opt` turns this off). `no_async_shaders` turns this off.
 4. Pipelines: built in the background, with a warm-up at start (`pipelines_estado.bin` lists what was used last time)
    and the driver's pipeline cache. If a driver rejects a pipeline, the stages are retranslated more conservatively
    (`no_safe_translation` turns that off), and the rejected SPIR-V goes to `<data>/pipelines_fallidas/`.
@@ -124,7 +124,10 @@ The game's buffers are its own memory, and the GPU can't read that memory direct
 
 The game's 1280x720 (or 1920x1080 docked) window texture is scaled to the screen by FSR 1 (EASU, then RCAS), or a
 plain blit with `no_fsr`. `picture_rect()` places it according to the aspect setting, with black around it when
-letterboxed. LSFG 2x frame generation (with the player's own `Lossless.dll`) can add a generated frame between real
+letterboxed. EASU is a compute pass; RCAS is a fragment pass straight into the swapchain image
+(`shaders/fsr_present.frag`), whose render pass clear is the black around the picture (`fsr_copy`: the compute RCAS and
+a copy, as before). The swapchain's short side is at most 1080 (`full_res_swapchain`): Android's display hardware
+scales it to the screen. LSFG 2x frame generation (with the player's own `Lossless.dll`) can add a generated frame between real
 ones. The FPS counter and the settings panel are drawn by the CPU into a small buffer that is copied on top.
 
 `window.cpp` also handles the frame rate (the game's clock, its MaxFps, the 20/25/40/45/60 limits) and dynamic
@@ -135,10 +138,11 @@ resolution (see [mh-rise.md](mh-rise.md)).
 - `SetupActivity`: the start screen. It asks for the game folder (only `exefs`, `romfs` and the DLC) and a data folder
   (saves, logs, cache, settings). Two copies of the app with different data folders can play Local Play together.
   `DumpScanner` checks the files: the build ID of `main`, the update's RomFS, and DLC IDs from the folder names.
-- `SettingsMenu`: the in-game menu, with Display, Graphics, Performance, Touch, Combos, Controller, Multiplayer and
+- `SettingsMenu`: the in-game menu, with Display, Graphics, Performance, Touch, Controller, Multiplayer and
   Debug. It shows only the options for the GPU the game last ran on (`<data>/gpu.txt`, written by `vk.cpp`;
-  `GpuInfo.java`); before the first start it shows them all. Display → Restore default settings deletes `mhr.ini` and the old switch files. The touch layout, combos and
+  `GpuInfo.java`); before the first start it shows them all. Display → Restore default settings deletes `mhr.ini` and the old switch files. The touch layout, controller bindings and
   button mapping are kept in SharedPreferences and survive that.
+- `Rumble`: the controller's haptics. `hid_vibration.cpp` leaves the loudest low/high amplitude of the game's vibration graph in `NnsdkInput::rumble_*` every 5 ms; the loader's `rumble_pusher` thread passes changes to `GameActivity.rumble`, which scales them by Settings → Controller → Haptic strength and plays them on each gamepad's motors (`Rumble.java`).
 - `TouchPad`, `Controls`: the on-screen controller, layout editing, show/hide per button and camera swipe.
 - `DriverActivity`: adding a custom Vulkan driver (AdrenoTools zips, loaded with libadrenotools) and `Lossless.dll`.
 - Package-name builds (`PACKAGE=com.antutu.ABenchMark tools/build_apk.sh`): some phones keep their clocks up for apps

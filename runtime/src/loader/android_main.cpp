@@ -585,6 +585,7 @@ void touch_point(int32_t action, float x, float y, int64_t time_ns, int32_t widt
 }
 
 bool mod_ui_hotkey(AInputEvent* event);  // (below, with the activity)
+void request_settings();
 void forget_held_keys();
 
 int32_t on_input(android_app* app, AInputEvent* event) {
@@ -609,6 +610,13 @@ int32_t on_input(android_app* app, AInputEvent* event) {
             }
             if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP && swallow_up) {
                 swallow_up = false;
+                return 1;
+            }
+            // Android's own Back (the navigation bar's button, or the swipe from the left edge) always opens the settings
+            // menu, as in other emulators, so there's always a way back to it. A controller's Back key (its source is a
+            // gamepad's) stays "-". Acts on the release; the press and its repeats are swallowed.
+            if ((AInputEvent_getSource(event) & AINPUT_SOURCE_GAMEPAD) != AINPUT_SOURCE_GAMEPAD) {
+                if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP) request_settings();
                 return 1;
             }
         }
@@ -731,6 +739,8 @@ void on_cmd(android_app* app, int32_t cmd) {
         g_window_state.window = app->window;
         if (!g_cfg.native_window) {  // la primera: arranca el juego
             g_cfg.native_window = app->window;
+            g_cfg.window_width = ANativeWindow_getWidth(app->window);
+            g_cfg.window_height = ANativeWindow_getHeight(app->window);
             g_window_state.serial = g_window_state.done = 1;
             pthread_t thread;
             pthread_create(&thread, nullptr, game_main, nullptr);
@@ -933,6 +943,72 @@ void* mod_ui_toggler(void*) {
     return nullptr;
 }
 
+// Android's Back with the settings as its action: the menu opens on the activity's thread (GameActivity.backToSettings); this
+// calls it from a thread of its own, since the input thread of the loader isn't attached to Java.
+void* settings_opener(void*) {
+    pthread_setname_np(pthread_self(), "Back");
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs attach{JNI_VERSION_1_6, "Back", nullptr};
+    if (g_activity && g_activity->vm->AttachCurrentThread(&env, &attach) == JNI_OK && env) {
+        jclass cls = env->GetObjectClass(g_activity->clazz);
+        jmethodID open = cls ? env->GetMethodID(cls, "backToSettings", "()V") : nullptr;
+        if (env->ExceptionCheck()) env->ExceptionClear(), open = nullptr;
+        if (open) {
+            env->CallVoidMethod(g_activity->clazz, open);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        g_activity->vm->DetachCurrentThread();
+    }
+    return nullptr;
+}
+
+void request_settings() {
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, settings_opener, nullptr) == 0) pthread_detach(thread);
+}
+
+// Controller haptics (GameActivity.rumble). nn::hid leaves what the game's vibration graph asks of the motors in
+// g_input.rumble_* every 5 ms; this thread (it needs to be attached to Java, and the game's threads aren't) hands it to the
+// activity when it changes, and again every 40 ms while it's on: the vibration the activity starts is a short one, so it is
+// renewed, and a game that stops asking (paused, or the graph gone) lets it end by itself. The strength the player chose and
+// which motors there are is the activity's business (Rumble.java), so this sends the game's amplitudes as they are.
+void* rumble_pusher(void*) {
+    pthread_setname_np(pthread_self(), "Rumble");
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs attach{JNI_VERSION_1_6, "Rumble", nullptr};
+    if (!g_activity || g_activity->vm->AttachCurrentThread(&env, &attach) != JNI_OK || !env) return nullptr;
+    jclass cls = env->GetObjectClass(g_activity->clazz);
+    jmethodID rumble = cls ? env->GetMethodID(cls, "rumble", "(FF)V") : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear(), rumble = nullptr;
+    if (!rumble) {  // (an app without haptics)
+        g_activity->vm->DetachCurrentThread();
+        return nullptr;
+    }
+    constexpr int64_t kStaleNs = 200ll * 1000000, kRenewNs = 40ll * 1000000;
+    float sent_low = 0.0f, sent_high = 0.0f;
+    int64_t sent_ns = 0;
+    for (;;) {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000ll + ts.tv_nsec;
+        float low = 0.0f, high = 0.0f;
+        if (now - g_input.rumble_ns.load(std::memory_order_acquire) < kStaleNs) {
+            low = g_input.rumble_low.load(std::memory_order_relaxed);
+            high = g_input.rumble_high.load(std::memory_order_relaxed);
+        }
+        const bool on = low > 0.0f || high > 0.0f, was_on = sent_low > 0.0f || sent_high > 0.0f;
+        const bool changed = on != was_on || std::fabs(low - sent_low) >= 0.03f || std::fabs(high - sent_high) >= 0.03f;
+        if (changed || (on && now - sent_ns >= kRenewNs)) {
+            env->CallVoidMethod(g_activity->clazz, rumble, static_cast<jfloat>(low), static_cast<jfloat>(high));
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            sent_low = low;
+            sent_high = high;
+            sent_ns = now;
+        }
+        usleep(10000);
+    }
+}
+
 void forget_held_keys() { g_held_keys.clear(); }
 
 bool mod_ui_hotkey(AInputEvent* event) {
@@ -1043,7 +1119,12 @@ void android_main(android_app* app) {
     // Why the last run ended, as Android recorded it (GameActivity writes it before the game starts)
     if (FILE* f = fopen((g_data + "/last_exit.txt").c_str(), "r")) {
         char line[512];
-        while (fgets(line, sizeof line, f)) printf("[android] %s", line);
+        while (fgets(line, sizeof line, f)) {
+            printf("[android] %s", line);
+            // Only a native crash (or no answer from Android at all) can be the GPU driver dying in the middle of a pipeline
+            // build; a swipe from recent apps or the low memory killer mid-build isn't (nvn/executor.cpp's pipeline guard).
+            if (!strstr(line, "a native crash") && !strstr(line, ": unknown")) setenv("NIER_EXIT_BENIGN", "1", 1);
+        }
         fclose(f);
         unlink((g_data + "/last_exit.txt").c_str());
     }
@@ -1056,6 +1137,10 @@ void android_main(android_app* app) {
     g_cfg.window_state = &g_window_state;
     g_cfg.text_input = &g_text;
     g_cfg.ask_text = ask_text;
+    {
+        pthread_t thread;
+        if (pthread_create(&thread, nullptr, rumble_pusher, nullptr) == 0) pthread_detach(thread);
+    }
     if (const char* a = getenv("NIER_AUTOJUEGO"); a && *a) {
         pthread_t thread;
         pthread_create(&thread, nullptr, autoplay, nullptr);

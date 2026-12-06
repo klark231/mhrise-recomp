@@ -10,6 +10,12 @@ import android.widget.Toast;
 import android.graphics.PixelFormat;
 import android.os.Bundle;
 import android.os.VibrationEffect;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.hardware.input.InputManager;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.Gravity;
 import android.os.Vibrator;
 import android.view.View;
@@ -34,6 +40,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     static native void nativeTouchPoint(int action, float x, float y, long timeNs, int viewWidth, int viewHeight);
     static native void nativePad(float deadzone, float trigger, int rightAxes, long[] combos, long[] mapping);
     static native void nativeTextAnswer(int serial, String text);
+    // What Android's Back does (1: opens the settings, 0: it is "-" for the game), to the loader
     static native void nativeTurbo(boolean on);
     // Load after the NativeActivity has configured the game paths and driver environment.
     private static final class RuntimeLifecycle {
@@ -109,15 +116,17 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         return false;
     }
 
-    // The frame rate the game is limited to (Display → FPS limit): the touch controls animate no faster
-    private int gameFps() {
+    // How often a moving stick redraws the touch controls (Settings → Display: touch_fps, 15 when not set)
+    static final int[] TOUCH_FPS = {15, 30, 60};
+    static int touchFps(Ini ini) {
+        String v = ini.get("touch_fps");
+        for (int fps : TOUCH_FPS)
+            if (Integer.toString(fps).equals(v != null ? v.trim() : null)) return fps;
+        return TOUCH_FPS[0];
+    }
+    private int touchFps() {
         File folder = SettingsMenu.gameFolder(this);
-        if (folder == null) return 30;
-        Ini ini = new Ini(folder);
-        if (ini.on("60fps")) return 60;
-        for (int fps : new int[] {45, 40, 25, 20})
-            if (ini.on("fps_" + fps)) return fps;
-        return 30;
+        return folder != null ? touchFps(new Ini(folder)) : TOUCH_FPS[0];
     }
     // The controller hotkey (android_main.cpp, from a thread of its own) and the floating button
     public void toggleModUi() {
@@ -143,12 +152,70 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     }
     private boolean shown;
     private Vibrator vibrator;
+    private Rumble rumbler;  // the controller's motors (Rumble.java)
+    private InputManager inputs;
+    // Controllers plugged in or out: the touch controls hide while there is one (Settings → Controller)
+    private final InputManager.InputDeviceListener padListener = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) { checkPad(); }
+        @Override public void onInputDeviceRemoved(int id) { checkPad(); }
+        @Override public void onInputDeviceChanged(int id) { checkPad(); }
+    };
+
+    // The name of a connected controller, or null. Only a real one counts: the phone's own buttons, fingerprint reader
+    // and keyboards show up as joysticks or gamepads on some phones (why this was taken out on 27-11: the touch controls
+    // hid with nothing connected), so it has to be external, not virtual, have a gamepad's face buttons or a stick, and
+    // not be named like one of those.
+    static String controllerConnected() {
+        try {
+            for (int id : InputDevice.getDeviceIds()) {
+                InputDevice d = InputDevice.getDevice(id);
+                if (d == null || d.isVirtual() || (Build.VERSION.SDK_INT >= 29 && !d.isExternal())) continue;
+                int sources = d.getSources();
+                boolean stick = (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+                if ((sources & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD && !stick) continue;
+                String name = d.getName() == null ? "" : d.getName();
+                String lower = name.toLowerCase(java.util.Locale.ROOT);
+                boolean notPad = false;
+                for (String word : new String[] {"virtual", "uinput", "gpio", "keypad", "consumer control", "qwerty", "fingerprint", "-fpc"})
+                    notPad |= lower.contains(word);
+                if (notPad) continue;
+                boolean[] has = d.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B);
+                if (has[0] || has[1] || stick) return name;  // (some controllers don't list their face buttons)
+            }
+        } catch (RuntimeException ignored) {
+            // (a device gone while listed)
+        }
+        return null;
+    }
+
+    private void checkPad() {
+        if (pad != null) pad.setPadConnected(controllerConnected() != null);
+    }
     private CaptureButton capture;  // the floating capture button, while Debug → Capture button is on
     private WindowManager.LayoutParams captureLp;
+
+    private android.net.wifi.WifiManager.MulticastLock lanLock;
+
+    // This phone's addresses on its local networks (Wi-Fi, its hotspot, Ethernet), for the Multiplayer settings
+    static java.util.List<String> localAddresses() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        try {
+            for (java.net.NetworkInterface i : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                if (!i.isUp() || i.isLoopback()) continue;
+                for (java.net.InetAddress a : java.util.Collections.list(i.getInetAddresses()))
+                    if (a instanceof java.net.Inet4Address && a.isSiteLocalAddress()) out.add(a.getHostAddress());
+            }
+        } catch (java.net.SocketException | RuntimeException ignored) {
+            // (none to show)
+        }
+        return out;
+    }
 
     @Override
     protected void onCreate(Bundle state) {
         noteLastExit();  // (before the game starts and opens its log)
+        File editorFolder = SettingsMenu.gameFolder(this);  // (an editor left open by a crash: not editing any more)
+        if (editorFolder != null) new HudLayout(new Ini(editorFolder), editorFolder).setEditing(false);
         super.onCreate(state);
         // Expand into the cutout (Settings → Display): the game's window over the strip beside the camera too
         File cutoutFolder = SettingsMenu.gameFolder(this);
@@ -159,9 +226,25 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         }
         controls = new Controls(this);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+        rumbler = new Rumble(this);
         applyPad();
         pad = new TouchPad(this, controls, this);
-        pad.setGameFps(gameFps());
+        pad.setPadConnected(controllerConnected() != null);
+        inputs = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        if (inputs != null) inputs.registerInputDeviceListener(padListener, new Handler(Looper.getMainLooper()));
+        // Local Play on the same Wi-Fi: phones find each other's hubs with a broadcast (ldn.cpp), which some phones' Wi-Fi
+        // drops to save power unless an app holds this while it needs them
+        try {
+            android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wifi != null) {
+                lanLock = wifi.createMulticastLock("mhriseport-local-play");
+                lanLock.setReferenceCounted(false);
+                lanLock.acquire();
+            }
+        } catch (RuntimeException e) {
+            lanLock = null;  // (without it the search still asks the addresses typed in)
+        }
+        pad.setRedrawFps(touchFps());
         luaAtLaunch = luaScripts();
         pad.setModsAvailable(luaAtLaunch);
         // La ventana del juego tiene que estar puesta para colgarle el panel: después del primer paso por la cola.
@@ -291,6 +374,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         if (modUi != null) modUi.onPause();
         applyTurbo(false);
         if (pad != null) pad.releaseAll();  // (un dedo que se queda en un botón al irse la app no lo deja pulsado)
+        if (rumbler != null) rumbler.stop();  // (a controller left buzzing in the background)
         if (controls != null) controls.saveNow();  // (the app may not come back: swiped away from recents, killed for memory)
         resumed = false;
         RuntimeLifecycle.update(false, false);
@@ -365,6 +449,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     protected void onDestroy() {
         // NativeActivity will tear down the runtime. Let parked threads finish cleanup with audio paused.
         RuntimeLifecycle.update(false, true);
+        if (inputs != null) inputs.unregisterInputDeviceListener(padListener);
+        if (lanLock != null && lanLock.isHeld()) lanLock.release();
         if (modUi != null) modUi.dispose();
         if (capture != null) {
             try {
@@ -393,14 +479,70 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         }
     }
 
+    // Android's Back (the button, or the swipe from the left edge) opens the settings: the loader (android_main.cpp, from a thread of its own) asks for the menu, as other emulators do
+    public void backToSettings() {
+        runOnUiThread(() -> {
+            if (pad == null || isFinishing() || pad.editing || (modUi != null && modUi.menuOpen())) return;
+            openMenu();
+        });
+    }
+
     void refresh() {
         controls.save();
         applyPad();
-        pad.setGameFps(gameFps());
+        pad.setRedrawFps(touchFps());
         pad.invalidate();
         showCapture();
         pad.setModsAvailable(luaScripts());
         applyTurbo(true);
+    }
+
+    // The HUD layout's drag editor (HudEditor.java), over everything else until Done
+    private HudEditor hudEditor;
+    void editHud() {
+        if (hudEditor != null || isFinishing()) return;
+        View decor = getWindow().getDecorView();
+        if (decor.getWindowToken() == null) return;
+        if (pad != null) pad.releaseAll();
+        File folder = SettingsMenu.gameFolder(this);
+        hudEditor = new HudEditor(this, new Ini(folder), folder, SettingsMenu.usesChinese(this), new HudEditor.Host() {
+            @Override
+            public void hudEditorClosed() {
+                closeHudEditor();
+            }
+
+            @Override
+            public android.graphics.Rect gameArea() {
+                View content = getWindow().getDecorView();
+                int[] at = new int[2];
+                content.getLocationOnScreen(at);
+                return new android.graphics.Rect(at[0], at[1], at[0] + content.getWidth(), at[1] + content.getHeight());
+            }
+        });
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT);
+        lp.token = decor.getWindowToken();
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        lp.setTitle("hud editor");
+        try {
+            getWindowManager().addView(hudEditor, lp);
+        } catch (RuntimeException e) {
+            System.err.println("[hud] couldn't open the HUD editor: " + e);
+            hudEditor = null;
+        }
+    }
+
+    private void closeHudEditor() {
+        if (hudEditor == null) return;
+        hudEditor.close();
+        try {
+            getWindowManager().removeView(hudEditor);
+        } catch (RuntimeException ignored) {
+            // (already gone with the window)
+        }
+        hudEditor = null;
     }
 
     void startEditing() {
@@ -442,6 +584,22 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         int amplitude = level == 1 ? 60 : level == 2 ? 140 : 255;
         vibrator.vibrate(VibrationEffect.createOneShot(ms, vibrator.hasAmplitudeControl() ? amplitude
                                                                                           : VibrationEffect.DEFAULT_AMPLITUDE));
+    }
+
+    // Controller haptics, from the loader's own thread (android_main.cpp, rumble_pusher): the game's vibration as amplitudes
+    // of its low and high bands, 0..1, at the strength Settings → Controller → Haptic strength gives (0: off)
+    void rumble(float low, float high) {
+        Rumble r = rumbler;
+        Controls c = controls;
+        if (r != null && c != null) r.set(low, high, c.rumble, c.rumblePhone);
+    }
+
+    // Settings' Test button: a short pulse at the chosen strength. False: no controller with a motor is connected.
+    boolean rumbleTest() {
+        Rumble r = rumbler;
+        if (r == null || !r.available(controls.rumblePhone)) return false;
+        r.test(controls.rumble, controls.rumblePhone);
+        return true;
     }
 
     // Software keyboard (swkbd.cpp, TextPrompt). The loader calls this from its own thread; the answer goes back with the
@@ -490,7 +648,9 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         if (!luaBuild(this)) return false;
         File folder = SettingsMenu.gameFolder(this);
         if (folder == null) return false;
-        if (new Ini(folder).on("object_explorer")) return true;
+        Ini ini = new Ini(folder);
+        if (ini.on("object_explorer")) return true;
+        if (!ini.on("no_quest_loader_ui") && QuestPacks.any(folder)) return true;
         try {
             for (ModFiles.Mod m : ModFiles.list(folder))
                 if (m.on && new File(m.dir, "reframework/autorun").isDirectory()) return true;
@@ -501,8 +661,9 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     // ---- pictures for buttons, and layout files (the system's file picker answers in onActivityResult) ----------------
 
-    private static final int PICK_IMAGE = 41, EXPORT_LAYOUT = 42, IMPORT_LAYOUT = 43, IMPORT_MOD = 44, IMPORT_CHEATS = 45, IMPORT_DRIVER = 46, IMPORT_DLL = 47;
+    private static final int PICK_IMAGE = 41, EXPORT_LAYOUT = 42, IMPORT_LAYOUT = 43, IMPORT_MOD = 44, IMPORT_CHEATS = 45, IMPORT_DRIVER = 46, IMPORT_DLL = 47, IMPORT_SHADERS = 55;
     private static final int SAVE_ZIP = 48, SAVE_FOLDER = 49, CONVERT_ZIP = 50, CONVERT_FOLDER = 51, SAVE_OUT = 52, LEARN_ZIP = 53, LEARN_FOLDER = 54;
+    private static final int QUEST_FILES = 56, QUEST_FOLDER = 57;
     private Controls.Ctl imageFor;      // the control a picked image goes to
     private Runnable afterPick;         // the menu or the editor's dialog, shown again
 
@@ -548,7 +709,60 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         start(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_DLL);
     }
 
+    // Settings → Memory and shaders: a shader pack for the warm-up (ShaderPack)
+    void importShaders() {
+        start(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_SHADERS);
+    }
+
+    // Settings → Mods & cheats → Custom quests: quest files or archives (one or several), or a folder (QuestPacks)
+    void importQuests(boolean folder) {
+        if (folder) start(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), QUEST_FOLDER);
+        else start(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), QUEST_FILES);
+    }
+
+    private void questsPicked(int request, Intent result) {
+        File data = SettingsMenu.gameFolder(this);
+        java.util.List<Uri> uris = new java.util.ArrayList<>();
+        if (result != null) {
+            if (result.getClipData() != null)
+                for (int i = 0; i < result.getClipData().getItemCount(); i++) uris.add(result.getClipData().getItemAt(i).getUri());
+            else if (result.getData() != null) uris.add(result.getData());
+        }
+        if (uris.isEmpty() || data == null) {
+            new SettingsMenu(this, controls).show();
+            return;
+        }
+        Toast.makeText(this, "Adding the quests…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String done;
+            try {
+                done = "Quests added: " + (request == QUEST_FOLDER
+                        ? QuestPacks.importFolder(getContentResolver(), uris.get(0), data)
+                        : QuestPacks.importFiles(getContentResolver(), uris, data)) + "";
+            } catch (java.io.IOException | RuntimeException e) {
+                done = "Couldn't add them: " + e.getMessage();
+            }
+            final String msg = done;
+            final boolean added = done.startsWith("Quests added");
+            runOnUiThread(() -> {
+                if (added) modsChanged(false, true);  // (the scripts reload with them, when they're running)
+                Toast.makeText(this, msg + ".", Toast.LENGTH_LONG).show();
+                if (!isFinishing()) new SettingsMenu(this, controls).show();
+            });
+        }, "QuestImport").start();
+    }
+
     private void importInto(int request, Uri uri) {
+        importInto(request, uri, null);
+    }
+
+    // A mod again, now that the person has said whether its .pak is for PC or Switch ("pc" or "switch")
+    void importModAs(Uri uri, String kind) {
+        importInto(IMPORT_MOD, uri, kind);
+    }
+
+    private void importInto(int request, Uri uri, String kind) {
         File data = SettingsMenu.gameFolder(this);
         if (uri == null || data == null) {
             new SettingsMenu(this, controls).show();
@@ -560,11 +774,17 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
             try {
                 if (request == IMPORT_MOD) {
                     ModFiles.lastImported = null;
-                    done = "Mod added: " + ModFiles.importArchive(getContentResolver(), uri, data);
+                    done = "Mod added: " + ModFiles.importArchive(getContentResolver(), uri, data, kind);
                 }
                 else if (request == IMPORT_CHEATS) done = "Cheats added: " + ModFiles.importCheats(getContentResolver(), uri, data);
+                else if (request == IMPORT_SHADERS) done = "Shader pack added: " + ShaderPack.install(getContentResolver(), uri, data);
                 else if (request == IMPORT_DRIVER) done = "Driver added: " + Drivers.unpack(this, uri) + ". Choose it in the list to use it.";
                 else done = "Lossless.dll imported (" + Drivers.importDll(this, uri, data) + "). It's used from the next start.";
+            } catch (PcPak.Unknown e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing()) new SettingsMenu(this, controls).askPakKind(uri);
+                });
+                return;
             } catch (java.io.IOException | RuntimeException e) {
                 done = "Couldn't add it: " + e.getMessage();
             }
@@ -728,8 +948,11 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
-        if (request == IMPORT_MOD || request == IMPORT_CHEATS || request == IMPORT_DRIVER || request == IMPORT_DLL) {
+        if (request == IMPORT_MOD || request == IMPORT_CHEATS || request == IMPORT_DRIVER || request == IMPORT_DLL
+                || request == IMPORT_SHADERS) {
             importInto(request, uri);
+        } else if (request == QUEST_FILES || request == QUEST_FOLDER) {
+            questsPicked(request, result == RESULT_OK ? data : null);
         } else if (request == SAVE_ZIP || request == SAVE_FOLDER || request == CONVERT_ZIP || request == CONVERT_FOLDER
                 || request == LEARN_ZIP || request == LEARN_FOLDER) {
             savePicked(request, uri);

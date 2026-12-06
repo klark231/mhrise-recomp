@@ -1,5 +1,6 @@
 #include "nnsdk/nvn/vk.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -109,6 +110,17 @@ void probe_limits(VkContext& c) {
 // TU_DEBUG=sysmem,nolrz,noubwc and FD_DEV_FEATURES=… for Turnip (still being brought up on the Adreno 8xx),
 // PAN_DEBUG / PANVK_DEBUG for PanVK. The settings menu writes it (Debug → Driver environment). Read at start-up.
 void driver_environment() {
+    // Mesa's drivers (PanVK, Turnip) keep compiled shaders on disk, in $HOME/.cache or $XDG_CACHE_HOME, and an Android app has
+    // neither: PanVK logs "Failed to create /data/.cache for shader cache ... disabling" and compiles everything again on
+    // every start (a 119 s warm-up on a Mali-G57). The app's own files folder is writable; a MESA_SHADER_CACHE_DIR of the
+    // user's own (env.MESA_SHADER_CACHE_DIR in mhr.ini, below) wins.
+    if (const char* home = getenv("NIER_INTERNO"); home && *home && !getenv("MESA_SHADER_CACHE_DIR")) {
+        const std::string dir = std::string(home) + "/mesa_cache";
+        mkdir(dir.c_str(), 0700);
+        setenv("MESA_SHADER_CACHE_DIR", dir.c_str(), 0);
+        setenv("MESA_GLSL_CACHE_DIR", dir.c_str(), 0);  // (older Mesa's name for it)
+        NVN_LOG("driver environment: MESA_SHADER_CACHE_DIR=%s\n", dir.c_str());
+    }
     // "env.NAME = value" lines of mhr.ini (Debug → Driver environment), set before the driver loads.
     for (const auto& [key, value] : nnsdk::ini::read()) {
         if (key.compare(0, 4, "env.") != 0 || key.size() == 4) continue;
@@ -123,25 +135,11 @@ bool create(VkContext& c, bool system_driver) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "MH Rise port";
     app.apiVersion = VK_API_VERSION_1_1;
-    std::vector<const char*> instance_ext = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
-    uint32_t available_count = 0;
-    vkEnumerateInstanceExtensionProperties(nullptr, &available_count, nullptr);
-    std::vector<VkExtensionProperties> available(available_count);
-    vkEnumerateInstanceExtensionProperties(nullptr, &available_count, available.data());
-    auto supports = [](const auto& extensions, const char* name) {
-        for (const auto& e : extensions) if (strcmp(e.extensionName, name) == 0) return true;
-        return false;
-    };
-    const bool surface_maintenance = supports(available, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) &&
-                                     supports(available, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
-    if (surface_maintenance) {
-        instance_ext.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
-        instance_ext.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
-    }
+    const char* instance_ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
-    ici.enabledExtensionCount = static_cast<uint32_t>(instance_ext.size());
-    ici.ppEnabledExtensionNames = instance_ext.data();
+    ici.enabledExtensionCount = 2;
+    ici.ppEnabledExtensionNames = instance_ext;
     if (VkResult r = vkCreateInstance(&ici, nullptr, &c.instance); r != VK_SUCCESS) {
         NVN_LOG("vkCreateInstance: %s\n", vk_result_name(r));
         return false;
@@ -205,12 +203,9 @@ bool create(VkContext& c, bool system_driver) {
     bool draw_indirect_count = false;
     // Opcionales: STORE_OP_NONE (Qualcomm) para no guardar los adjuntos que un pase no escribe (ver el ejecutor).
     for (const VkExtensionProperties& e : exts)
-        if (strcmp(e.extensionName, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME) == 0 ||
-            strcmp(e.extensionName, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) == 0 ||
-            strcmp(e.extensionName, "VK_KHR_load_store_op_none") == 0) {
-            device_ext.push_back(e.extensionName);
+        if (strcmp(e.extensionName, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME) == 0) {
+            device_ext.push_back(VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME);
             c.store_op_none = true;
-            if (strcmp(e.extensionName, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME) != 0) c.load_op_none = true;
         } else if (strcmp(e.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) == 0) {
             device_ext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
             c.display_timing = true;
@@ -285,18 +280,6 @@ bool create(VkContext& c, bool system_driver) {
         float16.shaderInt8 = VK_FALSE;
         dci.pNext = &float16;
         device_ext.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
-    }
-    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
-    if (surface_maintenance && supports(exts, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        f2.pNext = &maintenance;
-        vkGetPhysicalDeviceFeatures2(c.gpu, &f2);
-        if (maintenance.swapchainMaintenance1) {
-            maintenance.pNext = const_cast<void*>(dci.pNext);
-            dci.pNext = &maintenance;
-            device_ext.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
-            c.present_fences = true;
-        }
     }
     // Con <datos>/robusto, también robustBufferAccess2 (VK_EXT_robustness2): los índices leídos fuera del buffer de
     // índices (robustBufferAccess no los cubre) dan 0 en vez de un fallo de página.
@@ -425,15 +408,18 @@ bool create(VkContext& c, bool system_driver) {
         device_ext.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
         c.filter_minmax = true;
     }
+    if (has_ext(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)) {  // (format_lists, executor.cpp)
+        device_ext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+        c.image_format_list = true;
+    }
     NVN_LOG("shaderFloat16: %s\n", float16.shaderFloat16 ? "sí" : "no");
     dci.enabledExtensionCount = static_cast<uint32_t>(device_ext.size());
     dci.ppEnabledExtensionNames = device_ext.data();
     VkResult r = vkCreateDevice(c.gpu, &dci, nullptr, &c.device);
     if (r != VK_SUCCESS && device_ext.size() > 1) {  // sin las opcionales, antes que no arrancar
         NVN_LOG("vkCreateDevice con extensiones opcionales: %s; sin ellas\n", vk_result_name(r));
-        c.store_op_none = c.load_op_none = c.display_timing = c.push_descriptor = c.present_fences = false;
-        c.vertex_input_dynamic_state = c.extended_dynamic_state = false;
-        c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = false;
+        c.store_op_none = c.display_timing = c.push_descriptor = false;
+        c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = c.image_format_list = false;
         float16.shaderFloat16 = VK_FALSE;
         draw_indirect_count = false;
         dci.pNext = nullptr;

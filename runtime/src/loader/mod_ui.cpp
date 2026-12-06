@@ -164,9 +164,18 @@ bool key_state(lua_State *L, int which) {
 }
 int more_widgets(lua_State *L, Widget kind);
 int widget(lua_State *L) {
-  if (!drawing)
-    return luaL_error(L, "imgui requires an active on_frame or on_draw_ui callback");
   auto kind = static_cast<Widget>(lua_tointeger(L, lua_upvalueindex(1)));
+  if (!drawing) {
+    // REFramework lets a script load its fonts while it loads, and most do it there (Qurious Cheating stopped on it).
+    // Fonts are no-ops here anyway: one font, the system's.
+    if (kind == LoadFont) {
+      lua_pushnil(L);
+      return 1;
+    }
+    if (kind == PushFont || kind == PopFont || kind == PushFontSize || kind == PopFontSize)
+      return 0;
+    return luaL_error(L, "imgui requires an active on_frame or on_draw_ui callback");
+  }
   auto end = [&](Scope scope) {
     if (scopes.empty() || scopes.back() != scope)
       return luaL_error(L, "ImGui scope closed out of order");
@@ -245,8 +254,20 @@ int widget(lua_State *L) {
     int var = luaL_checkinteger(L, 1);
     if (var < 0 || var >= ImGuiStyleVar_COUNT)
       return luaL_argerror(L, 1, "unknown style variable");
-    if (ImGui::GetStyleVarInfo(var)->Count == 2) ImGui::PushStyleVar(var, vec2(L, 2));
-    else ImGui::PushStyleVar(var, float(luaL_checknumber(L, 2)));
+    // A number for a two-value variable (padding, spacing) goes to both: some scripts pass one there (AutoDodge's
+    // window padding) and stopped loading on the error. A table for a one-value variable: its first value.
+    if (ImGui::GetStyleVarInfo(var)->Count == 2) {
+      if (lua_isnumber(L, 2)) {
+        const float v = float(lua_tonumber(L, 2));
+        ImGui::PushStyleVar(var, ImVec2{v, v});
+      } else {
+        ImGui::PushStyleVar(var, vec2(L, 2));
+      }
+    } else if (lua_istable(L, 2)) {
+      ImGui::PushStyleVar(var, vec2(L, 2).x);
+    } else {
+      ImGui::PushStyleVar(var, float(luaL_checknumber(L, 2)));
+    }
     scopes.push_back(Scope::Style);
     return 0;
   }
@@ -1324,8 +1345,12 @@ void mod_lua::service_ui_frame() {
     ImGui::PopStyleColor();
     sections_drawn = 0;
     if (shown) {
+      // Lines wrap at the window's edge: a phone's window is narrow, and scripts' long status lines ran off it
+      // (their own windows keep ImGui's default)
+      ImGui::PushTextWrapPos(0.0f);
       draw_errors();
       draw_ui();
+      ImGui::PopTextWrapPos();
       content_height = ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + ImGui::GetStyle().WindowPadding.y;
       sections = sections_drawn;
     }

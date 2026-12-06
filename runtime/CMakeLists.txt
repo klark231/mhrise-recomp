@@ -32,6 +32,7 @@ add_library(nnsdk SHARED
   src/nnsdk/diag.cpp
   src/nnsdk/fs.cpp
   src/nnsdk/hid.cpp
+  src/nnsdk/motion.cpp
   src/nnsdk/libc.cpp
   src/nnsdk/mem.cpp
   src/nnsdk/movie.cpp
@@ -49,8 +50,6 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/count_check.cpp
   src/nnsdk/nvn/formats.cpp
   src/nnsdk/nvn/executor.cpp
-  src/nnsdk/nvn/pipeline_compiler.cpp
-  src/nnsdk/nvn/driver_pipeline_cache.cpp
   src/nnsdk/nvn/gpu_memory.cpp
   src/nnsdk/nvn/memory.cpp
   src/nnsdk/nvn/layout.cpp
@@ -64,14 +63,10 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/spirv_cache.cpp
   src/nnsdk/nvn/queue.cpp
   src/nnsdk/nvn/texture.cpp
-  src/nnsdk/nvn/texture_view.cpp
-  src/nnsdk/nvn/texture_region.cpp
-  src/nnsdk/nvn/vertex_fetch.cpp
-  src/nnsdk/nvn/present_image.cpp
-  src/nnsdk/nvn/present_probe.cpp
   src/nnsdk/nvn/vk.cpp
   src/nnsdk/nvn/window.cpp
   src/nnsdk/nvn/hud.cpp
+  src/nnsdk/nvn/filters.cpp
   src/nnsdk/nvn/fsr.cpp
   src/nnsdk/os.cpp
   src/nnsdk/vi.cpp
@@ -152,6 +147,8 @@ add_library(loader_core OBJECT
   src/loader/tls.cpp
   src/loader/tls_slow.S
   src/loader/probe.cpp
+  src/loader/game_frame.cpp
+  src/loader/game_window.cpp
   src/loader/probe_slow.S
 )
 target_include_directories(loader_core PUBLIC src)
@@ -189,9 +186,9 @@ if(MHRISE_LUA_DEBUG)
   target_include_directories(rise_lua PUBLIC "${lua54_SOURCE_DIR}/src")
   target_compile_definitions(loader_core PUBLIC MHRISE_LUA_DEBUG)
   target_sources(loader_core PRIVATE src/loader/tdb_lua.cpp src/loader/lua_mod_hooks.cpp src/loader/live_read.cpp
-    src/loader/application_lua.cpp src/loader/lua_frame_gc.cpp src/loader/lua_values.cpp src/loader/mod_ui.cpp src/loader/lua_data.cpp
+    src/loader/application_lua.cpp src/loader/quest_loader.cpp src/loader/map_fix.cpp src/loader/hud_layout.cpp src/loader/other_hunters.cpp src/loader/lua_frame_gc.cpp src/loader/lua_values.cpp src/loader/mod_ui.cpp src/loader/lua_data.cpp src/loader/mod_sound.cpp
     src/loader/lua_native_hooks.cpp src/loader/lua_explorer.cpp src/loader/native_hook.cpp src/loader/native_hook.S)
-  target_link_libraries(loader_core PUBLIC rise_lua rise_imgui_ui nlohmann_json::nlohmann_json log jnigraphics)  # (jnigraphics: d2d images)
+  target_link_libraries(loader_core PUBLIC rise_lua rise_imgui_ui nlohmann_json::nlohmann_json log jnigraphics aaudio mediandk z)  # (jnigraphics: d2d images; aaudio, mediandk, z: mod sounds)
 endif()
 
 # nier_loader: desde la terminal de la Flip, sin ventana.

@@ -1,8 +1,10 @@
 #include "loader/live_read.h"
+#include "loader/lua_native_hooks.h"
 #include "loader/application_lua.h"
 #include "loader/screen_projection.h"
 #include "loader/lua_mod_hooks.h"
 #include "loader/lua_values.h"
+#include "loader/rise_build.h"
 #include "loader/tls.h"
 #include <cmath>
 #include <codecvt>
@@ -94,6 +96,9 @@ void queue_release(Object &handle) {
 uintptr_t function(ReadFrame &f, uint32_t method) {
   auto offset = read<int32_t>(f.db.methods, size_t(method) * 12 + 8);
   uintptr_t address = f.encoded_base + offset;
+  if (address < f.main.addr(f.main.seg_off[0]) &&
+      mod_lua::is_virtual_hook_entry(method, address))
+    return address;
   if (!offset || address < f.main.addr(f.main.seg_off[0]) ||
       address >= f.main.addr(f.main.seg_off[0] + f.main.seg_size[0]) ||
       address % 4)
@@ -321,6 +326,35 @@ void read_box(lua_State *L, ReadFrame &f, uintptr_t value, uint32_t expected) {
   }
   read_scalar(L, kind, boxed_payload(f, value, actual));
 }
+// Of the overloads named so with as many parameters as there are arguments, the one the arguments fit best: a
+// string for System.String, a number for the numeric types, a boolean for System.Boolean, nil for anything that can
+// be null; the first declared on a tie
+uint32_t pick_overload(lua_State *L, ReadFrame &f, uint32_t type, std::string_view name, int arg) {
+  const int count = lua_gettop(L) - arg + 1;
+  uint32_t best = 0;
+  int best_score = -1;
+  for (uint32_t k : f.db.overloads(type, name, count)) {
+    auto sig = f.db.signature_offset(k);
+    int score = 0;
+    for (int i = 0; i < count; ++i) {
+      const std::string p = f.db.full_name(f.db.parameter_type(sig, i + 1));
+      const bool numeric = p == "System.Int32" || p == "System.UInt32" || p == "System.Int64" || p == "System.UInt64" ||
+                           p == "System.Int16" || p == "System.UInt16" || p == "System.Byte" || p == "System.SByte" ||
+                           p == "System.Single" || p == "System.Double";
+      switch (lua_type(L, arg + i)) {
+        case LUA_TSTRING: score += p == "System.String" ? 2 : 0; break;
+        case LUA_TNUMBER: score += numeric ? 2 : p == "System.String" ? -4 : 0; break;
+        case LUA_TBOOLEAN: score += p == "System.Boolean" ? 2 : 0; break;
+        case LUA_TNIL: score += numeric || p == "System.Boolean" ? -1 : 1; break;
+        default: break;
+      }
+    }
+    if (score > best_score) best = k, best_score = score;
+  }
+  if (!best) throw std::runtime_error("Unknown method: " + f.db.full_name(type) + "." + std::string(name));
+  return best;
+}
+
 uintptr_t engine_context(ReadFrame &f) {
   auto ctx = f.persistent ? current_vm_context(f.main) : f.context;
   if (!ctx)
@@ -503,6 +537,23 @@ uintptr_t method_argument(lua_State *L, ReadFrame &f, int index,
   alignas(16) uint8_t scratch[16 * sizeof(float)]{};
   write_scalar(L, index, kind, scratch);
   return 0;
+}
+// A reference field takes a new object the way the game's own stores do: the object gains a reference, the slot
+// swaps atomically, and the one it held loses the field's reference. REFramework does the same, and scripts written
+// for it set arrays and strings into fields.
+void store_reference(lua_State *L, ReadFrame &f, uint32_t type, std::span<uint8_t> bytes, int arg) {
+  slice(bytes, 0, sizeof(uintptr_t));
+  if (reinterpret_cast<uintptr_t>(bytes.data()) % alignof(uintptr_t))
+    throw std::runtime_error("Misaligned reference field");
+  auto value = method_argument(L, f, arg, type, true);
+  auto *slot = reinterpret_cast<uintptr_t *>(bytes.data());
+  if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == value)
+    return;
+  if (value)
+    reinterpret_cast<void (*)(uintptr_t)>(f.main.addr(0x6b43e80))(value);
+  Object old{__atomic_exchange_n(slot, value, __ATOMIC_ACQ_REL), 0, f.main.addr(0x6b44408)};
+  if (old.address)
+    queue_release(old);
 }
 // Keep a real managed Object[1] behind each typed ref. The VM then owns both
 // the old and the replacement reference across calls, including aliased slots.
@@ -713,6 +764,8 @@ int get_field(lua_State *L, ReadFrame &f, Object obj, std::string_view name,
       engine_context(f);
       if (kind == ValueKind::Struct)
         struct_field(L, f, field.type, bytes, write_arg);
+      else if (kind == ValueKind::Reference || kind == ValueKind::String)
+        store_reference(L, f, field.type, bytes, write_arg);
       else
         write_scalar(L, write_arg, kind, bytes);
       return 0;
@@ -880,8 +933,15 @@ int invoke(lua_State *L) {
       return get_field(L, f, obj, luaL_checkstring(L, arg));
     if (name == "set_field")
       return get_field(L, f, obj, luaL_checkstring(L, arg), arg + 1);
-    auto method = f.db.lookup_method(obj.type, std::string(name),
-                                     lua_gettop(L) - arg + 1);
+    uint32_t method = 0;
+    try {
+      method = f.db.lookup_method(obj.type, std::string(name), lua_gettop(L) - arg + 1);
+    } catch (const std::runtime_error &) {
+      // Several overloads with this many parameters (BehaviorTree.setCurrentNode takes a node's hash or its name):
+      // the one whose parameters fit the arguments, as a PC mod means it; on a tie the first declared, which is
+      // what REFramework's call gets by name
+      method = pick_overload(L, f, obj.type, name, arg);
+    }
     if (method)
       return managed_call(L, f, method, obj.address, arg);
     // PC scripts also access an existing instance field as
@@ -1264,14 +1324,73 @@ int invoke_descriptor(lua_State *L) {
   }
   return lua_error(L);
 }
+// A type's static fields: the VM keeps one block per type, in a table 0x30 bytes before its pointer to the TDB (as
+// REFramework finds them, shared/sdk/REContext.cpp). nullptr: the type has none yet (its class isn't set up).
+static uint8_t *static_fields(ReadFrame &f, uint32_t type) {
+  static int64_t table = -1;
+  const auto vm = *reinterpret_cast<const uintptr_t *>(f.main.addr(rise::build::kVmSlot));
+  if (!vm || !f.db.header) return nullptr;
+  auto plausible = [&](int64_t at) {
+    const auto elements = *reinterpret_cast<const uintptr_t *>(vm + at);
+    const auto size = *reinterpret_cast<const uint32_t *>(vm + at + 8);
+    return elements && (elements & 7) == 0 && size >= 2000 && size < 10000000;
+  };
+  if (table < 0) {
+    for (int64_t at = 0x40; at < 0x20000 && table < 0; at += 8) {
+      if (*reinterpret_cast<const uintptr_t *>(vm + at) != reinterpret_cast<uintptr_t>(f.db.header)) continue;
+      // 0x30 before it, or (as REFramework's fixup for TDB 71 allows) a slot or few either side
+      for (int64_t k : {0, -1, 1, -2, 2, -3, 3, -4, 4})
+        if (at - 0x30 + 8 * k >= 0 && plausible(at - 0x30 + 8 * k)) {
+          table = at - 0x30 + 8 * k;
+          break;
+        }
+      if (table < 0) throw std::runtime_error("The VM's static field table isn't where it was expected");
+    }
+    if (table < 0) throw std::runtime_error("The VM doesn't point to the TDB");
+  }
+  const auto elements = *reinterpret_cast<uint8_t *const *const *>(vm + table);
+  const auto size = *reinterpret_cast<const uint32_t *>(vm + table + 8);
+  return elements && type < size ? elements[type] : nullptr;
+}
+
+// A static field's value (get_data(nil)) or a new one for it (set_data(nil, value))
+static int static_field(lua_State *L, ReadFrame &f, const Tdb::Field &field, uint32_t declaring, bool write) {
+  auto *base = static_fields(f, declaring);
+  if (!base) {
+    if (write) throw std::runtime_error("Static field not set up yet");
+    lua_pushnil(L);
+    return 1;
+  }
+  auto bytes = std::span<uint8_t>(base + field.offset, 0x1000);  // (a view: the type sets how much is read)
+  auto kind = value_kind(f.db, field.type);
+  if (write) {
+    if (!f.persistent) throw std::runtime_error("Field update requires the live runtime");
+    engine_context(f);
+    if (kind == ValueKind::Struct)
+      struct_field(L, f, field.type, bytes, 3);
+    else if (kind == ValueKind::Reference || kind == ValueKind::String)
+      store_reference(L, f, field.type, bytes, 3);
+    else
+      write_scalar(L, 3, kind, bytes);
+    return 0;
+  }
+  if (kind == ValueKind::Reference || kind == ValueKind::String)
+    read_box(L, f, read<uintptr_t>(bytes, 0), field.type);
+  else if (kind == ValueKind::Struct)
+    struct_field(L, f, field.type, bytes, 0);
+  else
+    read_scalar(L, kind, bytes);
+  return 1;
+}
+
 static int descriptor_field(lua_State *L, bool write) {
   try {
     auto &f = live_frame(L);
     uint32_t i = lua_tointeger(L, lua_upvalueindex(2));
     auto declaring = read<uint32_t>(f.db.fields, 8ull * i) & id_mask;
     auto field = f.db.field(i, declaring);
-    if (write && (field.flags & (0x10 | 0x20 | 0x40)))
-      throw std::runtime_error("Expected a writable instance field");
+    if (write && (field.flags & (0x20 | 0x40)))
+      throw std::runtime_error("Expected a writable field");
     if ((field.flags & 0x50) == 0x50) {
       auto off = f.db.literal_offset(i);
       if (off < 0) {
@@ -1282,6 +1401,8 @@ static int descriptor_field(lua_State *L, bool write) {
                     slice(f.db.byte_pool, off, f.db.byte_pool.size() - off));
       return 1;
     }
+    if (field.flags & 0x10)  // static: get_data(nil), set_data(nil, value), as REFramework takes them
+      return static_field(L, f, field, declaring, write);
     auto o = object(L, 2);
     if (!isa(f.db, o.type, declaring))
       throw std::runtime_error("Incorrect field receiver");

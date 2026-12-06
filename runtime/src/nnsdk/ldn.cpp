@@ -5,7 +5,9 @@
 //    through the server, which splices the player's connection to one the host opens for it. Nobody forwards a port.
 //    Hubs are listed under this port's own link protocol (kLinkProtocol), so MH Rise only ever sees MH Rise hubs.
 //  - directly: the host also listens on a TCP port (<datos>/hub_port, 0: off), and Scan asks the addresses in
-//    <datos>/hub_hosts (one host[:port] per line) for their network.
+//    <datos>/hub_hosts (one host[:port] per line) for their network, and the phones on the same Wi-Fi or hotspot, found
+//    by themselves: Scan broadcasts a probe ("MHRL", u16 link protocol, room[16]) to UDP port kDiscoveryPort on each
+//    local network, and a host with the same matchmaking key answers "MHRH", u16 its TCP port.
 // The game's packets go by UDP when that gets through, else down the same connection (the host relays them between its
 // players; see "game packets by UDP" below): socket.cpp hands every datagram for a 169.254.x.x address to
 // ldn_net::send, and the ones that arrive are delivered to the game's socket by a loopback helper (ldn_net.h).
@@ -13,6 +15,13 @@
 // Settings (the game folder, written by the app's Multiplayer settings): hub_servers (one host[:port] per line;
 // "#" in front: kept in the list but not used; missing: the default server; "off": none), hub_key (the matchmaking key: only its SHA-256 is sent), hub_hosts,
 // hub_port. Read when a network is created or searched for.
+//
+// Newer hub servers (MHGU Relink's Rust mhgu-hub, "link protocol 4") differ from the first ones in two ways that matter here:
+// they turn away a link protocol above their -max-proto (100 unless the owner changed it), which kLinkProtocol and
+// kLinkProtocolV1 are, and they answer a LIST for any protocol from 4 up with HUBS4 (u32 count, count x (u64 id, u16 link
+// protocol, code[8], NetworkInfo)) instead of HUBS. So a search takes both answers, and a server that answers ERR_VERSION to
+// kLinkProtocol is spoken to under kLinkProtocolHub (below) instead, with the code[8] a HOST may carry after the
+// NetworkInfo left empty. The older servers are spoken to exactly as before.
 //
 // Server control frames: u32 size (of what follows), u8 type, payload, little endian. The first one has a header:
 // "MHGS", u16 server protocol (1), u16 link protocol, room[16] (SHA-256 of the key, the first 16 bytes; zeros without
@@ -34,6 +43,8 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -57,6 +68,7 @@
 #include <thread>
 #include <vector>
 
+#include "nnsdk/activity.h"
 #include "nnsdk/ldn_net.h"
 #include "nnsdk/os.h"
 #include "nnsdk/types.h"
@@ -140,7 +152,14 @@ constexpr uint16_t kLinkVersion = 2;         // 2: UDP and pings both ways
 // Builds before the UDP links: TCP only, the station pings the host, and they list under their own link protocol. A
 // host lists itself under both and takes their hellos too; a search lists both, and a join speaks the hub's version.
 constexpr uint16_t kLinkProtocolV1 = 0x5201, kLinkVersionV1 = 1;
+// For hub servers that turn kLinkProtocol away with ERR_VERSION (a -max-proto of 100 or so): small enough to pass, and
+// outside the 3-4 that MHGU's hubs pool under, so MH Rise's hubs still stay apart from MHGU's. The link frames are
+// kLinkVersion's: a hub server only splices them.
+constexpr uint16_t kLinkProtocolHub = 0x52;  // 'R'
+constexpr uint32_t kErrVersion = 4;
 constexpr uint16_t kDefaultPort = 39510;
+constexpr uint16_t kDiscoveryPort = 39511;  // (UDP: phones on the same network finding each other's hubs)
+constexpr int kDiscoveryMs = 600;
 // (Not the MHGU hub servers: their owners asked for MH Rise hubs to stay off them.)
 constexpr const char* kDefaultServers[] = {"meoli.viewdns.net"};
 constexpr const char* kRetiredServer = "morerokk-mhgurecomp-ldnserver.duckdns.org";  // never used, even if listed
@@ -359,7 +378,12 @@ bool read_frame(int fd, uint8_t* type, std::vector<uint8_t>* payload, size_t max
 // ---- the hub server's protocol ---------------------------------------------------------------------------------------
 
 enum : uint8_t { kList = 1, kHost = 2, kAttach = 3, kJoin = 4, kUpdate = 5, kPing = 6 };
-enum : uint8_t { kHubs = 16, kHosted = 17, kIncoming = 18, kSpliced = 19, kError = 20 };
+enum : uint8_t { kHubs = 16, kHosted = 17, kIncoming = 18, kSpliced = 19, kError = 20, kHubs4 = 21 };
+
+// The server turned our link protocol away (ERR_VERSION)
+bool refused_version(uint8_t type, const std::vector<uint8_t>& p) {
+    return type == kError && p.size() >= 4 && get32(p.data()) == kErrVersion;
+}
 
 std::vector<uint8_t> server_header(const std::array<uint8_t, 16>& room, uint16_t protocol = kLinkProtocol) {
     std::vector<uint8_t> h = {'M', 'H', 'G', 'S'};
@@ -381,6 +405,7 @@ struct Link {
     int node = -1;           // host side: the station's node id (1..7)
     uint16_t version = kLinkVersion;  // the other end's (kLinkVersionV1: no UDP, no pings from the host's side)
     uint32_t address = 0;    // host side: its address
+    const char* why = "it left";  // host side: why it left, for the log
     std::atomic<bool> open{true};
     // UDP (below): the station's token, the hub server's relay pair and our secret (0: a direct link), where this
     // link's datagrams go (the relay, or the other console once known), and when we last heard the other end by UDP
@@ -439,6 +464,7 @@ void signal_change() {
 
 void set_state(State s) {
     if (g_state.exchange(s) == s) return;
+    nnsdk::activity_state().keep_running(s == State_AccessPointCreated || s == State_StationConnected);
     signal_change();
 }
 
@@ -708,7 +734,7 @@ void host_drop(const std::shared_ptr<Link>& link) {
     }
     ::close(link->fd);
     if (changed) {
-        printf("[ldn] player %d left\n", link->node);
+        printf("[ldn] player %d left (%s)\n", link->node, link->why);
         broadcast_info();
     }
 }
@@ -789,6 +815,7 @@ void host_serve(int fd, uint64_t generation, uint32_t relay_pair, uint64_t relay
            link->address >> 8 & 255, link->address & 255, link->version < kLinkVersion ? ", an older build: TCP only" : "");
     broadcast_info();
     int64_t last_ping = now_ms(), last_heard = now_ms();
+    link->why = "the network closed";
     while (g_generation == generation && link->open) {
         if (now_ms() - last_ping > kLinkPingMs) {
             link->send(kLinkPing, {});
@@ -796,24 +823,36 @@ void host_serve(int fd, uint64_t generation, uint32_t relay_pair, uint64_t relay
         }
         pollfd pf{fd, POLLIN, 0};
         if (poll(&pf, 1, 1000) == 0) {
-            if (now_ms() - last_heard > kLinkSilenceMs) break;
+            if (now_ms() - last_heard > kLinkSilenceMs) {
+                link->why = "nothing heard for 30 s";
+                break;
+            }
             continue;
         }
-        if (!read_frame(fd, &type, &p, kMaxLinkFrame, static_cast<int>(kLinkSilenceMs))) break;
+        if (!read_frame(fd, &type, &p, kMaxLinkFrame, static_cast<int>(kLinkSilenceMs))) {
+            link->why = "the connection closed";
+            break;
+        }
         last_heard = now_ms();
         if (type == kData && p.size() >= kDataHeader)
             host_route(link, link->address, get16(p.data() + 4), get32(p.data() + 6), get16(p.data() + 10),
                        p.data() + kDataHeader, p.size() - kDataHeader);
-        else if (type == kBye)
+        else if (type == kBye) {
+            link->why = "it left";
             break;
+        }
     }
     host_drop(link);
 }
 
 // The host's listing on one hub server: HOST, then tickets for players who join (ATTACH opens their link)
-void host_on_server(Endpoint server, uint64_t generation, uint16_t protocol) {
+void host_on_server(Endpoint server, uint64_t generation, uint16_t first_protocol) {
     const std::array<uint8_t, 16> room = room_of_key();
+    // (a server that turns kLinkProtocol away is listed on under kLinkProtocolHub instead; kLinkProtocolV1's listing
+    // just fails there as it did)
+    bool hub_dialect = false;
     while (g_generation == generation) {
+        const uint16_t protocol = first_protocol == kLinkProtocol && hub_dialect ? kLinkProtocolHub : first_protocol;
         const int fd = connect_to(server, kConnectTimeoutMs);
         if (fd >= 0) {
             auto conn = std::make_shared<Link>();
@@ -823,12 +862,14 @@ void host_on_server(Endpoint server, uint64_t generation, uint16_t protocol) {
                 std::lock_guard lock(g_mu);
                 body.insert(body.end(), g_info.begin(), g_info.end());
             }
+            if (protocol == kLinkProtocolHub) body.insert(body.end(), 8, 0);  // (no session code: a hub of 4 or more may carry one)
             uint8_t type = 0;
             std::vector<uint8_t> p;
             if (conn->send(kHost, body) && read_frame(fd, &type, &p, kMaxServerFrame, kAnswerTimeoutMs) &&
                 type == kHosted && p.size() >= 8) {
                 printf("[ldn] hub listed on %s (id %016llx)%s\n", server.host.c_str(),
-                       static_cast<unsigned long long>(get64(p.data())), protocol == kLinkProtocolV1 ? " for older builds" : "");
+                       static_cast<unsigned long long>(get64(p.data())), protocol == kLinkProtocolV1    ? " for older builds"
+                                                        : protocol == kLinkProtocolHub ? " (link protocol 0x52)" : "");
                 {
                     std::lock_guard lock(g_mu);
                     g_server_conns.push_back(conn);
@@ -864,6 +905,16 @@ void host_on_server(Endpoint server, uint64_t generation, uint16_t protocol) {
                 }
                 std::lock_guard lock(g_mu);
                 g_server_conns.erase(std::remove(g_server_conns.begin(), g_server_conns.end(), conn), g_server_conns.end());
+            } else if (first_protocol == kLinkProtocol && refused_version(type, p)) {
+                // (the other way round too: a server that stopped turning it away, or one that turns both away, is tried again)
+                hub_dialect = !hub_dialect;
+                printf("[ldn] %s turned link protocol %#x away: listing %s\n", server.host.c_str(), protocol,
+                       hub_dialect ? "under 0x52 (a newer hub server)" : "under the usual one");
+                if (hub_dialect) {  // (listed again at once, not 10 s later)
+                    conn->close();
+                    ::close(fd);
+                    continue;
+                }
             } else if (type == kError && p.size() >= 4 && protocol == kLinkProtocol) {
                 printf("[ldn] %s didn't list the hub (error %u)\n", server.host.c_str(), get32(p.data()));
             }
@@ -889,12 +940,94 @@ void host_listen(uint64_t generation) {
     }
 }
 
+// Answers the probes of phones on the same network looking for hubs (see the top): its TCP port, to the ones that
+// share its matchmaking key
+void host_discovery(uint64_t generation, uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    const int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in in{};
+    in.sin_family = AF_INET;
+    in.sin_port = htons(kDiscoveryPort);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&in), sizeof in) != 0) {
+        printf("[ldn] can't take UDP port %u (%s): phones nearby won't find this hub by themselves\n", kDiscoveryPort,
+               strerror(errno));
+        ::close(fd);
+        return;
+    }
+    const std::array<uint8_t, 16> room = room_of_key();
+    while (g_generation == generation) {
+        pollfd pf{fd, POLLIN, 0};
+        if (poll(&pf, 1, 500) != 1) continue;
+        uint8_t probe[22];
+        sockaddr_in from{};
+        socklen_t len = sizeof from;
+        const ssize_t n = ::recvfrom(fd, probe, sizeof probe, 0, reinterpret_cast<sockaddr*>(&from), &len);
+        if (n != sizeof probe || memcmp(probe, "MHRL", 4) != 0 || get16(probe + 4) != kLinkProtocol ||
+            memcmp(probe + 6, room.data(), room.size()) != 0)
+            continue;
+        uint8_t answer[6] = {'M', 'H', 'R', 'H'};
+        put16(answer + 4, port);
+        ::sendto(fd, answer, sizeof answer, 0, reinterpret_cast<sockaddr*>(&from), len);
+    }
+    ::close(fd);
+}
+
+// The hosts on the phone's own networks (Wi-Fi, its hotspot, Ethernet) that answer a probe within kDiscoveryMs
+std::vector<Endpoint> discover_lan(const std::array<uint8_t, 16>& room) {
+    std::vector<Endpoint> out;
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return out;
+    const int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+    uint8_t probe[22] = {'M', 'H', 'R', 'L'};
+    put16(probe + 4, kLinkProtocol);
+    memcpy(probe + 6, room.data(), room.size());
+    std::vector<uint32_t> targets{INADDR_BROADCAST};  // (and each network's own broadcast address: some drop the first)
+    if (ifaddrs* list = nullptr; getifaddrs(&list) == 0) {
+        for (ifaddrs* i = list; i; i = i->ifa_next)
+            if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) && (i->ifa_flags & IFF_BROADCAST) &&
+                !(i->ifa_flags & IFF_LOOPBACK) && i->ifa_broadaddr)
+                targets.push_back(ntohl(reinterpret_cast<sockaddr_in*>(i->ifa_broadaddr)->sin_addr.s_addr));
+        freeifaddrs(list);
+    }
+    for (uint32_t t : targets) {
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(kDiscoveryPort);
+        to.sin_addr.s_addr = htonl(t);
+        ::sendto(fd, probe, sizeof probe, 0, reinterpret_cast<sockaddr*>(&to), sizeof to);
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kDiscoveryMs);
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+        if (left <= 0) break;
+        pollfd pf{fd, POLLIN, 0};
+        if (poll(&pf, 1, static_cast<int>(left)) != 1) break;
+        uint8_t answer[6];
+        sockaddr_in from{};
+        socklen_t len = sizeof from;
+        if (::recvfrom(fd, answer, sizeof answer, 0, reinterpret_cast<sockaddr*>(&from), &len) != sizeof answer ||
+            memcmp(answer, "MHRH", 4) != 0 || !get16(answer + 4))
+            continue;
+        char ip[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
+        Endpoint e{ip, get16(answer + 4)};
+        if (std::none_of(out.begin(), out.end(), [&](const Endpoint& o) { return o.host == e.host && o.port == e.port; }))
+            out.push_back(e);
+    }
+    ::close(fd);
+    return out;
+}
+
 // ---- station ---------------------------------------------------------------------------------------------------------
 
 void station_run(std::shared_ptr<Link> link, uint64_t generation) {
     uint8_t type;
     std::vector<uint8_t> p;
     int reason = DisconnectReason_SignalLost;
+    const char* why = "a send failed";
     int64_t last_ping = now_ms(), last_heard = now_ms();
     while (g_generation == generation && link->open) {
         if (now_ms() - last_ping > kLinkPingMs) {
@@ -904,12 +1037,15 @@ void station_run(std::shared_ptr<Link> link, uint64_t generation) {
         pollfd pf{link->fd, POLLIN, 0};
         if (poll(&pf, 1, 1000) == 0) {
             if (link->version >= kLinkVersion && now_ms() - last_heard > kLinkSilenceMs) {  // (an older host never pings)
-                printf("[ldn] the host said nothing for %lld s\n", static_cast<long long>(kLinkSilenceMs / 1000));
+                why = "nothing heard for 30 s";
                 break;
             }
             continue;
         }
-        if (!read_frame(link->fd, &type, &p, kMaxLinkFrame, static_cast<int>(kLinkSilenceMs))) break;
+        if (!read_frame(link->fd, &type, &p, kMaxLinkFrame, static_cast<int>(kLinkSilenceMs))) {
+            why = "the connection closed";
+            break;
+        }
         last_heard = now_ms();
         if (type == kData && p.size() >= kDataHeader) {
             deliver(get32(p.data()), get16(p.data() + 4), get16(p.data() + 10), p.data() + kDataHeader,
@@ -932,9 +1068,9 @@ void station_run(std::shared_ptr<Link> link, uint64_t generation) {
     g_links.clear();
     g_address = 0;
     g_disconnect_reason = reason;
-    printf("[ldn] disconnected from the host\n");
-    g_state = State_Station;
-    signal_change();
+    printf("[ldn] disconnected from the host (%s)\n",
+           reason == DisconnectReason_DestroyedByUser ? "it closed the network" : why);
+    set_state(State_Station);
 }
 
 // Hello, welcome: the station's place in the network
@@ -987,24 +1123,32 @@ bool station_join(int fd, const UserConfig& user, uint16_t lcv, bool direct, uin
 
 // ---- search ----------------------------------------------------------------------------------------------------------
 
-std::vector<Found> list_server(int index, const Endpoint& server, const std::array<uint8_t, 16>& room, uint16_t protocol) {
+std::vector<Found> list_server(int index, const Endpoint& server, const std::array<uint8_t, 16>& room, uint16_t protocol,
+                               bool* refused = nullptr) {
     std::vector<Found> out;
     const int fd = connect_to(server, kConnectTimeoutMs);
     if (fd < 0) return out;
     const std::vector<uint8_t> f = make_frame(kList, server_header(room, protocol));
-    uint8_t type;
+    uint8_t type = 0;
     std::vector<uint8_t> p;
-    if (send_all(fd, f.data(), f.size()) && read_frame(fd, &type, &p, kMaxServerFrame, kAnswerTimeoutMs) && type == kHubs &&
-        p.size() >= 4) {
-        const uint32_t count = get32(p.data());
-        for (uint32_t i = 0; i < count && 4 + (i + 1) * (8 + kInfoSize) <= p.size(); i++) {
-            Found h;
-            h.server = index;
-            h.protocol = protocol;
-            h.version = protocol == kLinkProtocolV1 ? kLinkVersionV1 : kLinkVersion;
-            h.hub = get64(p.data() + 4 + i * (8 + kInfoSize));
-            memcpy(h.info.data(), p.data() + 4 + i * (8 + kInfoSize) + 8, kInfoSize);
-            out.push_back(h);
+    if (send_all(fd, f.data(), f.size()) && read_frame(fd, &type, &p, kMaxServerFrame, kAnswerTimeoutMs)) {
+        if ((type == kHubs || type == kHubs4) && p.size() >= 4) {
+            // HUBS: id, NetworkInfo. HUBS4 (a newer server, for a protocol of 4 or more): id, u16 the hub's link protocol,
+            // code[8], NetworkInfo. (A hub is joined under the protocol it was searched for under.)
+            const size_t entry = 8 + (type == kHubs4 ? 2 + 8 : 0) + kInfoSize;
+            const uint32_t count = get32(p.data());
+            for (uint32_t i = 0; i < count && 4 + (i + 1) * entry <= p.size(); i++) {
+                const uint8_t* e = p.data() + 4 + i * entry;
+                Found h;
+                h.server = index;
+                h.protocol = protocol;
+                h.version = protocol == kLinkProtocolV1 ? kLinkVersionV1 : kLinkVersion;
+                h.hub = get64(e);
+                memcpy(h.info.data(), e + entry - kInfoSize, kInfoSize);
+                out.push_back(h);
+            }
+        } else if (refused && refused_version(type, p)) {
+            *refused = true;
         }
     }
     ::close(fd);
@@ -1058,16 +1202,36 @@ Result scan(NetworkInfo* out, int* count, int max, const ScanFilter& filter) {
     const std::vector<Endpoint> servers = hub_servers();
     const std::vector<Endpoint> hosts = search_hosts();
     const std::array<uint8_t, 16> room = room_of_key();
-    // (this version's hubs first: a newer host is also listed for older builds, and the duplicate is dropped below)
-    std::vector<std::vector<Found>> results(2 * servers.size() + hosts.size());
+    // (this version's hubs first: a newer host is also listed for older builds, and the duplicate is dropped below.) Slots:
+    // [0, n) kLinkProtocol, [n, 2n) kLinkProtocolV1, [2n, 3n) kLinkProtocolHub (only for a server that turned kLinkProtocol
+    // away), then the direct hosts
+    const size_t n_servers = servers.size();
+    std::vector<std::vector<Found>> results(3 * n_servers + hosts.size() + 1);  // (the last: the ones found nearby)
     std::vector<std::thread> threads;
-    for (size_t i = 0; i < servers.size(); i++) {
-        threads.emplace_back([&, i] { results[i] = list_server(static_cast<int>(i), servers[i], room, kLinkProtocol); });
+    for (size_t i = 0; i < n_servers; i++) {
+        threads.emplace_back([&, i] {
+            bool refused = false;
+            results[i] = list_server(static_cast<int>(i), servers[i], room, kLinkProtocol, &refused);
+            if (refused) results[2 * n_servers + i] = list_server(static_cast<int>(i), servers[i], room, kLinkProtocolHub);
+        });
         threads.emplace_back(
-            [&, i] { results[servers.size() + i] = list_server(static_cast<int>(i), servers[i], room, kLinkProtocolV1); });
+            [&, i] { results[n_servers + i] = list_server(static_cast<int>(i), servers[i], room, kLinkProtocolV1); });
     }
     for (size_t i = 0; i < hosts.size(); i++)
-        threads.emplace_back([&, i] { results[2 * servers.size() + i] = query_host(hosts[i]); });
+        threads.emplace_back([&, i] { results[3 * n_servers + i] = query_host(hosts[i]); });
+    size_t nearby = 0;
+    threads.emplace_back([&] {
+        std::vector<Endpoint> found = discover_lan(room);
+        std::erase_if(found, [&](const Endpoint& e) {  // (the ones typed in are asked already)
+            return std::any_of(hosts.begin(), hosts.end(), [&](const Endpoint& h) { return h.host == e.host && h.port == e.port; });
+        });
+        nearby = found.size();
+        std::vector<std::thread> queries;
+        std::vector<std::vector<Found>> answers(found.size());
+        for (size_t i = 0; i < found.size(); i++) queries.emplace_back([&, i] { answers[i] = query_host(found[i]); });
+        for (auto& q : queries) q.join();
+        for (auto& a : answers) results.back().insert(results.back().end(), a.begin(), a.end());
+    });
     for (auto& t : threads) t.join();
     std::vector<Found> all;
     for (auto& r : results)
@@ -1091,7 +1255,9 @@ Result scan(NetworkInfo* out, int* count, int max, const ScanFilter& filter) {
         g_found = std::move(all);
     }
     static int logged = 0;
-    if (logged++ < 20) printf("[ldn] search: %d hubs (%zu servers, %zu direct hosts)\n", n, servers.size(), hosts.size());
+    if (logged++ < 20)
+        printf("[ldn] search: %d hubs (%zu servers, %zu direct hosts, %zu found nearby)\n", n, servers.size(), hosts.size(),
+               nearby);
     return ResultSuccess;
 }
 
@@ -1216,6 +1382,7 @@ Result create(const NetworkConfig& config_ref, const SecurityConfig& security_re
         in.sin_port = htons(port);
         if (g_listen >= 0 && ::bind(g_listen, reinterpret_cast<sockaddr*>(&in), sizeof in) == 0 && ::listen(g_listen, 8) == 0) {
             std::thread(host_listen, generation).detach();
+            std::thread(host_discovery, generation, port).detach();
         } else {
             printf("[ldn] can't listen on port %u (%s): direct joins off\n", port, strerror(errno));
             if (g_listen >= 0) ::close(g_listen), g_listen = -1;
@@ -1254,6 +1421,7 @@ Result Initialize() {
 void Finalize() {
     leave(true);
     g_state = State_None;
+    nnsdk::activity_state().keep_running(false);
     g_state_event = nullptr;  // (the game destroys it afterwards)
 }
 

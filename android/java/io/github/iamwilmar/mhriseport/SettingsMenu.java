@@ -38,10 +38,17 @@ import java.util.function.IntSupplier;
 // are the game's switches: empty files in the game folder (runtime/src/nnsdk/nvn/flags.h) that the game checks once a
 // second. The ones only read at start-up say so in their help.
 final class SettingsMenu {
+    // The picture filters, in the order of runtime/src/nnsdk/nvn/shaders/filters.comp (mhr.ini picture_filter = index)
+    private static final int FILTER_COUNT = 9;
+    // mhr.ini filter = 1..11 from before (the Winlator presets): the nearest of today's, as filters.cpp reads it
+    private static final int[] OLD_FILTERS = {0, 3, 5, 4, 6, 2, 5, 4, 0, 2, 0, 2};
+
     static final int PANEL = 0xF0201010, ROW = 0xFF2C1614, EDGE = 0xFFC49646, GOLD = 0xFFE2B65C, CREAM = 0xFFF0E4C8,
             DIM = 0xFFB09C84, RED = 0xFFB0221E, GREEN = 0xFF508E36;
 
     private static int section = 0;  // last one opened (for the life of the process)
+    private static boolean questsOpen;  // Mods & cheats shows Custom quests
+    private static String questPack;    // ...and in it this pack's quests (its folder's name without the '#')
 
     private final GameActivity activity;
     private final Controls cfg;
@@ -142,7 +149,7 @@ final class SettingsMenu {
 
     private String[] sectionNames() {
         return new String[] {tr("Display", "显示"), tr("Graphics", "图形"), tr("GPU driver", "GPU 驱动"), tr("Frame generation", "帧生成"), tr("Performance", "性能"),
-                tr("Touch controls", "触控"), tr("Combos", "组合键"), tr("Controller", "实体手柄"),
+                tr("Touch controls", "触控"), tr("Controller", "实体手柄"),
                 tr("Multiplayer", "多人游戏"), tr("Saves", "存档"), tr("Mods & cheats", "MOD 与金手指"), tr("Debug", "调试")};
     }
 
@@ -157,6 +164,8 @@ final class SettingsMenu {
             b.setBackground(plate(on ? 0xFF3E2616 : ROW, on ? 2 : 1, 2));
             b.setOnClickListener(v -> {
                 section = k;
+                questsOpen = false;
+                questPack = null;
                 build();
                 scroll.scrollTo(0, 0);
             });
@@ -174,16 +183,48 @@ final class SettingsMenu {
             case 3: buildFrameGen(); break;
             case 4: buildPerformance(); break;
             case 5: buildTouch(); break;
-            case 6: buildCombos(); break;
-            case 7: buildController(); break;
-            case 8: buildMultiplayer(); break;
-            case 9: buildSaves(); break;
-            case 10: buildMods(); break;
+            case 6: buildController(); break;
+            case 7: buildMultiplayer(); break;
+            case 8: buildSaves(); break;
+            case 9: buildMods(); break;
             default: buildDebug(); break;
         }
     }
 
+    // mhr.ini hud_probe_tail = "skip,count" (see docs/hud-probe.md)
+    private int tailValue(int index) {
+        String v = ini.get("hud_probe_tail");
+        if (v == null) return 0;
+        try {
+            return Integer.parseInt(v.split(",")[index].trim());
+        } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
+            return 0;
+        }
+    }
+
+    private void setTail(int skip, int count) {
+        ini.set("hud_probe_hide", null);  // (the older absolute setting: it would keep hiding its draws)
+        ini.set("hud_probe_tail", count <= 0 ? null : skip + "," + count);
+    }
+
+    private HudLayout hudLayout;
+
     private void buildDisplay() {
+        if (hudLayout == null) hudLayout = new HudLayout(ini, folder);
+        header(tr("HUD layout", "HUD 布局"));
+        toggle(tr("Move HUD and windows", "自定义 HUD 与窗口位置"), tr("Lets you move and resize parts of the game's interface on their own: HP, the party list, "
+                + "the item bar, the minimap, the chat, the menu's window and more. Each part keeps its place wherever it shows.",
+                "允许单独移动并缩放游戏界面的各部分：体力、队伍、道具栏、小地图、聊天、菜单窗口等。每个部分在任何画面都保持同一位置。"),
+                () -> hudLayout.enabled() ? 1 : 0, v -> hudLayout.setEnabled(v == 1));
+        action(tr("Drag to edit", "拖动编辑"), tr("A named frame over each part on the screen: drag it with one finger, size it with two or with − and +. "
+                + "Open it where the part shows (a menu's window: with that menu open).", "屏幕上每个部分显示一个带名称的框：单指拖动，双指或 − / + 缩放。请在该部分显示时打开（菜单窗口需先打开对应菜单）。"), () -> {
+            dialog.dismiss();
+            activity.editHud();
+        });
+        action(tr("Reset the layout", "重置布局"), tr("Every part back to where the game puts it.", "所有部分恢复为游戏默认位置。"), () -> {
+            hudLayout.resetAll();
+            build();
+        });
         header(tr("Menu", "菜单"));
         String language = tr("Menu language", "菜单语言");
         int selected = chinese ? 1 : 0;
@@ -204,7 +245,7 @@ final class SettingsMenu {
                 });
         action(resetArmed ? tr("Tap again to restore the defaults", "再点一次恢复默认设置") : tr("Restore default settings", "恢复默认设置"),
                 tr("Puts every setting of this menu back as it comes: graphics, performance, debug and the driver "
-                        + "variables. Your touch layout, combos and button mapping stay. Some settings need a restart.", "重置图形、性能、调试及驱动变量。保留触控布局、组合键和按键映射。部分设置重启后生效。"),
+                        + "variables. Your touch layout, controller bindings and button mapping stay. Some settings need a restart.", "重置图形、性能、调试及驱动变量。保留触控布局、手柄绑定和按键映射。部分设置重启后生效。"),
                 () -> {
                     if (!resetArmed) {
                         resetArmed = true;
@@ -227,11 +268,29 @@ final class SettingsMenu {
                 new String[] {null, "resolution_240", "resolution_360", "resolution_432", "resolution_480", "resolution_576",
                         "resolution_648", "resolution_720"});
         exclusive(tr("Aspect ratio", "宽高比"),
-                tr("The shape of the picture on your screen, like Eden's setting. 16:9 is the game's own, with black bars at "
-                        + "the sides on a long phone. The others stretch the game's picture to that shape; Stretch fills the "
-                        + "whole screen. Applies at once.", "默认 16:9，宽屏两侧留黑。可拉伸至指定比例或铺满屏幕。立即生效。"),
+                tr("The shape of the picture on your screen. 16:9 is the game's own, with black bars at the sides on a long "
+                        + "phone. With Render at the chosen shape on, the others draw the game at that shape: 21:9 or Stretch on "
+                        + "a long phone shows more of the world at the sides, with the HUD and menus at their own shape, from the "
+                        + "game's next start (until then the picture is widened from 16:9 in the village and quests). With it "
+                        + "off, the game's 16:9 picture is stretched to that shape.", "默认 16:9，长屏两侧留黑。开启“按所选比例渲染”时，其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧，下次启动生效（在此之前，村庄或任务中的 16:9 画面会被加宽）。关闭时，游戏的 16:9 画面被拉伸至该比例。"),
                 new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"), tr("Force 16:10", "强制 16:10"), tr("Stretch to screen", "铺满屏幕")},
                 new String[] {null, "aspect_4_3", "aspect_21_9", "aspect_16_10", "aspect_stretch"});
+        flag(tr("Render at the chosen shape", "按所选比例渲染"),
+                tr("On: with an aspect ratio other than 16:9 the game renders at that shape itself, with more of the world at "
+                        + "the sides (and HUD shape below applies). Off: the game is left as it is and draws its own 16:9 "
+                        + "picture, which is stretched to the chosen shape (Stretch fills the screen), HUD included. Takes "
+                        + "effect on the next start.",
+                        "开启：选择 16:9 以外的宽高比时，游戏直接按该比例渲染，两侧可见更多场景（下方的 HUD 形状生效）。"
+                        + "关闭：不修改游戏，游戏仍绘制 16:9 画面，再连同 HUD 拉伸至所选比例（铺满屏幕则填满）。下次启动生效。"),
+                "no_native_aspect", true);
+        exclusive(tr("HUD shape", "HUD 形状"),
+                tr("How the game fills an aspect ratio other than 16:9. Original: the game renders at that shape and shows more "
+                        + "of the world at the sides, with the HUD and menus at their own shape. Stretched: the game's 16:9 picture "
+                        + "and its HUD are stretched out to the edges together. Takes effect on the next start.",
+                        "使用 16:9 以外的宽高比时游戏如何填满画面。原始比例：游戏按该比例渲染，两侧可见更多场景，HUD 与菜单保持原有比例。"
+                        + "拉伸：游戏的 16:9 画面连同 HUD 一起拉伸至边缘。下次启动生效。"),
+                new String[] {tr("Original", "原始比例"), tr("Stretched", "拉伸")},
+                new String[] {null, "hud_stretch"});
         flag(tr("Expand into the cutout", "使用摄像头挖孔区域"),
                 tr("Use the strip beside the camera cutout too, as in Eden and Azahar. Off: Android keeps the picture clear "
                         + "of it. With a wider aspect ratio or Stretch, On shows the picture right to the edge. Takes "
@@ -246,19 +305,64 @@ final class SettingsMenu {
                         + "away from the phone's OpenGL driver; Mali's crashed there while hunting. Off by default on MediaTek "
                         + "and Exynos. Takes effect the next time you start the game.", "开启后使用 Android GPU 绘制触控界面，关闭后使用 CPU。部分 Mali 设备的 OpenGL 驱动可能在狩猎时崩溃，联发科和 Exynos 设备默认关闭。下次启动生效。"),
                 () -> GameActivity.touchOnGpu(ini) ? 1 : 0, v -> ini.set("touch_gpu", v != 0 ? "1" : "0"));
+        choice(tr("Touch controls refresh rate", "虚拟手柄刷新率"),
+                tr("How many times a second a moving stick redraws the on-screen controls. Your input reaches the game at "
+                        + "once either way; a lower rate leaves more of the GPU (or, drawn by the CPU, a core) to the game. "
+                        + "15 by default. Applies at once.", "摇杆移动时虚拟手柄画面每秒的重绘次数。操作输入始终即时发送给游戏，不受此项影响；刷新率越低，留给游戏的 GPU（CPU 绘制时为 CPU）越多。默认 15。立即生效。"),
+                new String[] {"15", "30", "60"}, () -> {
+                    int fps = GameActivity.touchFps(ini);
+                    for (int i = 0; i < GameActivity.TOUCH_FPS.length; i++)
+                        if (GameActivity.TOUCH_FPS[i] == fps) return i;
+                    return 0;
+                }, v -> ini.set("touch_fps", v == 0 ? null : Integer.toString(GameActivity.TOUCH_FPS[v])));
         flag(tr("Docked mode", "底座模式"),
                 tr("The game thinks it's on the dock: its TV picture (1080p output, about twice the pixels of handheld) and "
                         + "your controls as player 1's Pro Controller. Much more work for the GPU: for strong phones. Takes "
                         + "effect on the next start.", "使用主机的电视模式（1080p 输出，像素约为掌机的两倍），控制器作为玩家一的 Pro 手柄。GPU 负载较高，下次启动生效。"),
                 "dock_mode", false);
-        flag(tr("Dynamic resolution", "动态分辨率"),
-                tr("If the GPU can't finish a frame in time, it lowers the resolution in steps (down to 73 % of the base) "
-                        + "and raises it again when there's room. Off: always the base.", "GPU 来不及完成一帧时逐级降低分辨率，最低为基础分辨率的 73%；负载降低后再升高。关闭后固定为基础分辨率。"),
-                "no_dynamic_resolution", true);
+        exclusive(tr("Dynamic resolution", "动态分辨率"),
+                tr("If the GPU can't finish a frame in time, the resolution goes down in steps and back up when there's "
+                        + "room. Standard: down to 73 % of the base, starting at full. Wide: down to half, starting low "
+                        + "after every load and climbing while the GPU keeps up (for weak phones that sit at 73 %). Off: "
+                        + "always the base. Applies at once.",
+                        "GPU 来不及完成一帧时逐级降低分辨率，有余力时再升高。标准：最低为基础分辨率的 73%，从满分辨率开始。宽范围：最低为一半，每次加载后从低分辨率开始，GPU 跟得上时逐步升高（适合停在 73% 的弱机）。关闭：固定为基础分辨率。立即生效。"),
+                new String[] {tr("Standard (73-100 %)", "标准（73-100%）"), tr("Wide (50-100 %)", "宽范围（50-100%）"), tr("Off", "关")},
+                new String[] {null, "dynres_wide", "no_dynamic_resolution"});
         flag(tr("FSR upscaling", "FSR 超分辨率"),
                 tr("AMD FSR 1 takes the 720p picture to the screen sharper than a plain scale. Off: linear scaling, a "
                         + "little cheaper.", "使用 AMD FSR 1 将 720p 画面放大至屏幕。关闭后采用开销较低的线性缩放。"),
                 "no_fsr", true);
+        choice(tr("Picture filter", "画面滤镜"),
+                tr("A look over the whole picture. Balanced: a little sharper and livelier. Sharpen: detail only. "
+                        + "Clarity: local contrast for the game's soft look. Vivid: stronger colour. Cinematic: soft "
+                        + "highlights, film tones. Bright: lifted shadows for dark areas. Warm, Cool: colour temperature. "
+                        + "Made not to flicker in motion, and applied to frame generation's frames too. One extra pass "
+                        + "over each frame (well under a millisecond of GPU), nothing when Off. Applies at once.",
+                        "整体画面风格。均衡：略微锐利、色彩更生动。锐化：只增强细节。清晰：增强局部对比，改善画面偏软。鲜艳：更浓的色彩。"
+                        + "电影：柔和高光与电影色调。明亮：提亮暗部，便于看清暗处。暖色、冷色：色温。运动中不闪烁，补帧画面同样生效。"
+                        + "每帧多一次处理（远低于 1 毫秒 GPU），关闭时无开销。立即生效。"),
+                new String[] {tr("Off", "关闭"), tr("Balanced", "均衡"), tr("Sharpen", "锐化"), tr("Clarity", "清晰"),
+                        tr("Vivid", "鲜艳"), tr("Cinematic", "电影"), tr("Bright", "明亮"), tr("Warm", "暖色"),
+                        tr("Cool", "冷色")}, () -> {
+                    String v = ini.get("picture_filter");
+                    if (v == null) {
+                        String old = ini.get("filter");
+                        int o = old == null ? 0 : parseInt(old);
+                        return o >= 1 && o < OLD_FILTERS.length ? OLD_FILTERS[o] : 0;
+                    }
+                    int n = parseInt(v);
+                    return n >= 0 && n < FILTER_COUNT ? n : 0;
+                }, v -> {
+                    ini.set("filter", null);
+                    ini.set("picture_filter", Integer.toString(v));
+                });
+        choice(tr("Filter strength", "滤镜强度"),
+                tr("How strong the picture filter is. Applies at once.", "画面滤镜的强度。立即生效。"),
+                new String[] {tr("Light", "弱"), tr("Medium", "中"), tr("Strong", "强")}, () -> {
+                    String v = ini.get("filter_strength");
+                    int n = v == null ? 65 : parseInt(v);
+                    return n < 50 ? 0 : n < 85 ? 1 : 2;
+                }, v -> ini.set("filter_strength", v == 1 ? null : v == 0 ? "35" : "100"));
 
         header(tr("Picture", "图像"));
         final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps"};
@@ -274,8 +378,29 @@ final class SettingsMenu {
                 }, v -> {
                     for (int i = 1; i < caps.length; i++) put(caps[i], i == v);
                 });
-        flag(tr("FPS counter", "帧率计数器"), tr("The number in the corner.", "在屏幕角落显示帧率。"), "no_fps",
+        flag(tr("FPS counter", "帧率计数器"), tr("The fps number on the screen.", "在屏幕上显示帧率。"), "no_fps",
                 true);
+        choice(tr("Overlay position", "悬浮窗位置"), tr("Where the counter and the box sit on the screen. Applies at once.", "帧率与指标框在屏幕上的位置。立即生效。"),
+                new String[] {tr("Top left", "左上"), tr("Top middle", "上中"), tr("Top right", "右上"),
+                        tr("Bottom left", "左下"), tr("Bottom middle", "下中"), tr("Bottom right", "右下")},
+                () -> iniInt("hud_pos", 0, 5, 0), v -> ini.set("hud_pos", String.valueOf(v)));
+        choice(tr("Overlay size", "悬浮窗大小"), tr("Size of the text in the box. Applies at once.", "指标框的文字大小。立即生效。"),
+                new String[] {tr("Small", "小"), tr("Normal", "标准"), tr("Large", "大")},
+                () -> iniInt("hud_size", 0, 2, 1), v -> ini.set("hud_size", String.valueOf(v)));
+        choice(tr("Overlay layout", "悬浮窗布局"), tr("Vertical: one line per item. Horizontal: all items in one row along the edge, "
+                        + "like Winlator's. Applies at once.", "纵向：每项一行。横向：所有项目排成一行。立即生效。"),
+                new String[] {tr("Vertical", "纵向"), tr("Horizontal", "横向")},
+                () -> iniInt("hud_horizontal", 0, 1, 0), v -> ini.set("hud_horizontal", String.valueOf(v)));
+        final int[] opacities = {100, 80, 60, 40, 20, 0};
+        choice(tr("Overlay opacity", "悬浮窗不透明度"), tr("How much of the box's background covers the game; the text stays solid. "
+                        + "0 leaves only the text. Applies at once.", "指标框背景遮住游戏画面的程度，文字始终不透明。0：仅显示文字。立即生效。"),
+                new String[] {"100 %", "80 %", "60 %", "40 %", "20 %", "0 %"}, () -> {
+                    final int cur = iniInt("hud_opacity", 0, 100, 100);
+                    int best = 0;
+                    for (int i = 1; i < opacities.length; i++)
+                        if (Math.abs(opacities[i] - cur) < Math.abs(opacities[best] - cur)) best = i;
+                    return best;
+                }, v -> ini.set("hud_opacity", String.valueOf(opacities[v])));
 
         header(tr("Performance overlay", "性能监视"));
         note(tr("More lines under the FPS counter, each on its own. With any of them on, the counter becomes a small box "
@@ -283,8 +408,8 @@ final class SettingsMenu {
         flag(tr("Frame time", "帧时间"), tr("How long the game's frames take (ms), and the 1 % low: the fps of its slowest frames, "
                 + "which is what you feel as stutter.", "显示每帧耗时（毫秒）及 1% Low 帧率，反映最慢一组帧的表现。"), "no_hud_frametime", true);
         flag(tr("CPU usage", "CPU 占用率"), tr("How much of the phone's CPU the game uses, all cores together.", "游戏使用的 CPU 比例，合计所有核心。"), "no_hud_cpu", true);
-        flag(tr("GPU usage", "GPU 占用率"), tr("How busy the GPU is. Only where the phone lets apps read it (many Adreno phones do; most "
-                + "others show N/A).", "GPU 的繁忙程度。部分 Adreno 设备允许读取；无法读取时显示 N/A。"), "no_hud_gpu", true);
+        flag(tr("GPU usage", "GPU 占用率"), tr("How busy the GPU is. Only where the phone lets apps read it (many Adreno and MediaTek "
+                + "phones do; the others show N/A).", "GPU 的繁忙程度。许多 Adreno 和联发科设备允许读取；无法读取时显示 N/A。"), "no_hud_gpu", true);
         flag(tr("Memory", "内存"), tr("The game's own RAM, then the phone's used / total.", "显示游戏内存，以及设备已用和总内存。"), "no_hud_ram", true);
         flag(tr("Heat", "发热"), tr("How close the phone is to slowing itself down from heat (Android's own measure, Android 12 and "
                 + "later): at 100 % it throttles hard. Yellow from 80 %, red from 95 %.", "Android 12 及以上显示系统热压力。80% 起为黄色，95% 起为红色，达到 100% 时会明显降频。"), "no_hud_heat", true);
@@ -323,6 +448,16 @@ final class SettingsMenu {
                         + "big fights. Applies at once.", "粒子、烟雾等半透明特效的绘制分辨率。游戏默认已降低，继续调低会使特效变模糊，同时减轻大型战斗的 GPU 负载。立即生效。"),
                 new String[] {tr("Game's", "游戏默认"), tr("One step lower", "降低一级"), tr("Two steps lower", "降低两级")},
                 new String[] {null, "effects_lower", "effects_lowest"});
+        exclusive(tr("Other hunters (experimental)", "其他猎人（实验性）"),
+                tr("In multiplayer, what's drawn of the other players and their buddies. No effects: without their attack "
+                        + "and skill effects. Simple: like Frontier's simple team display, each hunter a figure in their "
+                        + "player colour with their name, each Palico a cat's head and each Palamute a dog's. Only the "
+                        + "picture changes: they play and hit as before. Applies at once.",
+                        "多人游戏中其他玩家及其随从的显示方式。无特效：不显示其攻击和技能特效。"
+                        + "简易：类似 Frontier 的简易队伍显示，猎人显示为玩家颜色的人形标记并带有名字，随从猫显示为猫头，随从犬显示为狗头。"
+                        + "仅影响画面，其他玩家的行动与攻击照常。立即生效。"),
+                new String[] {tr("Full", "完整"), tr("No effects", "无特效"), tr("Simple", "简易")},
+                new String[] {null, "other_hunters_no_effects", "other_hunters_hidden"});
         flag(tr("Ambient occlusion (experimental)", "环境光遮蔽（实验性）"),
                 tr("The soft darkening where things meet (the game's geometry AO). Off: flatter look, less GPU work. "
                         + "Applies at once.", "在物体接触处添加柔和的暗部。关闭后画面更平，GPU 负载更低。立即生效。"),
@@ -358,6 +493,13 @@ final class SettingsMenu {
                         + "less work for the GPU, simpler models a little closer. Applies at once.", "调整随距离切换低细节模型的时机。调低后，更近的模型也会简化，GPU 负载随之下降。立即生效。"),
                 new String[] {tr("Game's", "游戏默认"), tr("Low", "低"), tr("Lowest", "更低"), tr("Minimum", "最低"), tr("High", "高")},
                 new String[] {null, "model_detail_low", "model_detail_lowest", "model_detail_min", "model_detail_high"});
+        exclusive(tr("Render distance", "渲染距离"),
+                tr("How far away small and medium things (rocks, plants, props, small monsters) stay drawn, as a share of "
+                        + "the game's own distance. Lower: they disappear sooner in the distance and the GPU draws less. "
+                        + "Terrain, big monsters and hunters are big enough to stay. Applies at once.",
+                        "小型和中型物体（岩石、植物、道具、小怪物）在多远距离内仍会绘制，按游戏默认距离的比例计算。调低后远处物体更早消失，GPU 绘制更少。地形、大型怪物和猎人足够大，不受影响。立即生效。"),
+                new String[] {tr("100% (game's)", "100%（游戏默认）"), "75%", "50%", "33%", "25%"},
+                new String[] {null, "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25"});
         exclusive(tr("Texture streaming", "纹理流送"),
                 tr("How many of the largest texture sizes the game skips loading. Fewer: blurrier textures up close, less "
                         + "memory and bandwidth. Applies as textures load.", "跳过最高的若干级纹理。较小的纹理在近处更模糊，但可节省内存和带宽。加载纹理时生效。"),
@@ -472,7 +614,7 @@ final class SettingsMenu {
         note(tr("Shows about twice the game's fps (30 → 60) by making a picture between each two of the game's. With your own "
                 + "Lossless.dll (from Lossless Scaling on Steam, Windows: in the program's folder; not included with the "
                 + "app) it can use Lossless Scaling's; otherwise the port's own.", "在相邻两帧之间生成中间帧，例如将 30 帧提升至 60 帧。可用内置算法，也可从自己的 Windows 版 Lossless Scaling 程序目录导入 Lossless.dll。"));
-        toggle(tr("Frame generation", "帧生成"), tr("On or off while you play (the same as the in-game panel's row).", "游戏中可随时开关，与游戏内面板的选项相同。"),
+        toggle(tr("Frame generation", "帧生成"), tr("On or off while you play.", "游戏中可随时开关。"),
                 () -> has("lsfg") ? 1 : 0, v -> ini.set("lsfg", v != 0 ? "1" : "0"));
         if (dll.isFile()) {
             String[] kinds = {"Lossless Scaling", tr("Built-in", "内置")};
@@ -539,12 +681,6 @@ final class SettingsMenu {
                         + "less heat). Off by default: if graphics glitch with it on, turn it off. Applies at once.",
                         "狩猎中游戏的许多 GPU 屏障只要求先画完像素。开启后这些屏障只等待像素部分，而不是整个 GPU（等待更少，发热略低）。默认关闭，若开启后画面异常可关闭。立即生效。"),
                 "barrier_bits", false);
-        flag(tr("Fast textures", "快速纹理"),
-                tr("For speed over accuracy: each draw's textures are looked up by where the game keeps them ("
-                        + "not what they are now), and textures the CPU rewrites are checked every other frame. Less CPU time "
-                        + "in busy places, but old glitches can come back: blood as big patches, magnified particles, a texture "
-                        + "a frame late. Applies at once.", "以准确性换取速度：按游戏存放纹理的位置查找每次绘制的纹理，CPU 改写的纹理隔帧检查。人多的场景 CPU 负担更低，但旧问题可能重现：血迹变成大块、粒子被放大、纹理晚一帧更新。立即生效。"),
-                "fast_textures", false);
         exclusive(tr("Pipeline worker threads", "管线编译线程数"),
                 tr("Threads available to build GPU pipelines. More can finish shader warm-up sooner. "
                         + "A draw waits if its pipeline is still being built. Takes effect on the next start.", "可用于编译 GPU 管线的线程数。增加线程可加快预热；绘制仍会等待正在构建的管线。下次启动生效。"),
@@ -583,6 +719,11 @@ final class SettingsMenu {
                 tr("Smaller caches, as on a phone with less than 5 GB (it's already like that there). Takes effect on the "
                         + "next start.", "减小缓存。内存不足 5 GB 的设备默认启用。下次启动生效。"),
                 "low_memory", false);
+        flag(tr("Memory saver", "内存回收"),
+                tr("When the phone has less than 800 MB free, textures nothing has drawn for 20 seconds are let go and "
+                        + "loaded again when they're needed (a short hitch then). For phones where Android closes the game "
+                        + "after a few hunts. Applies at once.", "设备可用内存低于 800 MB 时，释放 20 秒内未使用的纹理，需要时重新加载（届时可能短暂卡顿）。适用于连续狩猎几次后游戏被系统关闭的设备。立即生效。"),
+                "memory_saver", false);
         flag(tr("Shader warm-up", "着色器预热"),
                 tr("At start it builds the pipelines seen in earlier runs, so they don't drop frames when they appear. "
                         + "Takes effect on the next start.", "启动时编译之前用过的管线，减少它们再次出现时的卡顿。下次启动生效。"),
@@ -591,10 +732,49 @@ final class SettingsMenu {
                 tr("A shader the game hasn't used before is translated in the background, and what needs it shows a moment "
                         + "late the first time. Off: the game stops until it's translated (a short freeze).", "后台翻译首次出现的着色器，对应物体可能稍晚显示。关闭后游戏会等待翻译完成。"),
                 "no_async_shaders", true);
+        shaderPack();
         flag(tr("Pipelines on one thread", "单线程管线编译"),
                 tr("No background threads or warm-up: more stutter, but some drivers crash building several at once "
                         + "(PowerVR is like that by itself). Takes effect on the next start.", "关闭后台编译及预热，可能增加卡顿，适用于并行编译会崩溃的驱动。PowerVR 默认启用。下次启动生效。"),
                 "single_thread_pipelines", false);
+    }
+
+    // The shader pack (ShaderPack): the game's compute shaders translated ahead in the background, so the first time a
+    // hunt needs one it is read from the cache instead of freezing the game while it's translated
+    private void shaderPack() {
+        File data = gameFolder(activity);
+        if (data == null) return;
+        ShaderPack.Info pack = ShaderPack.installed(data);
+        if (pack != null) {
+            long done = Math.min(ShaderPack.done(data), pack.warm);
+            note(tr("Shader pack: ", "着色器包：") + ShaderPack.describe(pack)
+                    + (done >= pack.warm ? tr("; all built.", "；已全部编译。")
+                                         : tr("; ", "；") + done + tr(" built so far.", " 个已编译。")));
+        } else {
+            note(tr("No shader pack. With one, the game's compute shaders are translated ahead in the background (from a "
+                            + "minute after the start), so the first big effects of a hunt don't freeze the game. Make it from "
+                            + "your own game files with tools/rise_shader_pack.py.",
+                    "尚无着色器包。添加后会在后台提前翻译游戏的计算着色器（启动约一分钟后开始），狩猎中首次出现的大型特效不再卡顿。可用 tools/rise_shader_pack.py 从你自己的游戏文件生成。"));
+        }
+        action(tr("Add a shader pack (.pack or .zip)", "添加着色器包（.pack 或 .zip）"),
+                tr("Pick a rise_shaders.pack made from the game's files (or a zip with it). It replaces the one there; what "
+                        + "was already built stays.", "选择由游戏文件生成的 rise_shaders.pack（或包含它的 zip）。会替换现有的包，已编译的内容保留。"),
+                () -> {
+                    dialog.dismiss();
+                    activity.importShaders();
+                });
+        if (pack == null) return;
+        flag(tr("Shader pack warm-up", "着色器包预热"),
+                tr("Translates the pack's shaders in the background, on the slow cores and only with memory to spare. Off "
+                        + "pauses it. Applies at once.", "在小核后台翻译包内着色器，仅在内存充足时进行。关闭即暂停。立即生效。"),
+                "no_shader_warmup", true);
+        action(tr("Remove the shader pack", "移除着色器包"),
+                tr("Deletes rise_shaders.pack. What it built stays in the SPIR-V cache.", "删除 rise_shaders.pack。已编译的内容仍保留在 SPIR-V 缓存中。"),
+                () -> {
+                    ShaderPack.remove(data);
+                    dialog.dismiss();
+                    new SettingsMenu(activity, cfg).show();
+                });
     }
 
     // Local Play over the internet (runtime/src/nnsdk/ldn.cpp): hubs created in the game's Local Play are listed on the
@@ -690,6 +870,10 @@ final class SettingsMenu {
                 });
 
         header(tr("Direct connections", "直接连接"));
+        List<String> here = GameActivity.localAddresses();
+        note(tr("On the same Wi-Fi or hotspot, phones find each other's hubs by themselves (with the same matchmaking key). "
+                        + "If one doesn't show up, add the other phone's address below.", "在同一 Wi-Fi 或热点下，手机会自动找到彼此的集会区域（需相同匹配密钥）。若找不到，请在下方添加另一台手机的地址。")
+                + (here.isEmpty() ? "" : tr(" This phone: ", " 本机地址：") + String.join(", ", here)));
         List<String> hosts = lines("hub_hosts");
         for (int i = 0; i < hosts.size(); i++) {
             final int k = i;
@@ -700,8 +884,8 @@ final class SettingsMenu {
                 build();
             }, false);
         }
-        action(tr("Add search host", "添加搜索主机"), tr("Another phone's address (IP, or IP:port) to look for its hub directly, on the same "
-                + "Wi-Fi or with its port forwarded.", "输入另一台设备的 IP 或 IP:端口以搜索其集会区域。两台设备需在同一 Wi-Fi 下，或已配置端口转发。"), () -> ask(tr("Add search host", "添加搜索主机"), tr("IP or IP:port", "IP 或 IP:端口"), "", 128, text -> {
+        action(tr("Add search host", "添加搜索主机"), tr("Another phone's address (IP, or IP:port) to look for its hub directly: one the "
+                + "search doesn't find by itself, or one elsewhere with its port forwarded.", "输入另一台设备的 IP 或 IP:端口以直接搜索其集会区域：用于自动搜索找不到的设备，或已配置端口转发的远程设备。"), () -> ask(tr("Add search host", "添加搜索主机"), tr("IP or IP:port", "IP 或 IP:端口"), "", 128, text -> {
                     if (text.isEmpty()) return;
                     List<String> l = lines("hub_hosts");
                     if (!l.contains(text)) l.add(text);
@@ -808,6 +992,17 @@ final class SettingsMenu {
             android.widget.Toast.makeText(activity, tr("Lua scripts reloaded.", "Lua 脚本已重新加载。"), android.widget.Toast.LENGTH_SHORT).show();
     }
 
+    // A mod's .pak that holds neither Switch game files nor any the PC file list names: only the person knows which
+    void askPakKind(android.net.Uri uri) {
+        show();
+        dropDown(tr("Is this .pak mod for PC or Switch?", "这个 .pak MOD 是 PC 版还是 Switch 版的？"),
+                new String[] {tr("PC (made for Fluffy Mod Manager)", "PC 版（Fluffy Mod Manager 用）"),
+                        tr("Switch (made for Eden, Yuzu or a Switch)", "Switch 版（Eden、Yuzu 或 Switch 用）")}, -1, k -> {
+                    dialog.dismiss();
+                    activity.importModAs(uri, k == 0 ? "pc" : "switch");
+                });
+    }
+
     // Game files changed: restart now (losing what isn't saved), or later from Mods & cheats
     void askRestart() {
         dropDown(tr("Restart to load the mod's game files? Progress since your last save is lost.",
@@ -828,6 +1023,22 @@ final class SettingsMenu {
         }
         String next = tr(" Takes effect on the next start.", "下次启动生效。");
         note(tr("For testing drivers and sending logs. If the game looks right, leave all of this as it is.", "用于测试驱动和收集日志。画面正常时可保留默认设置。"));
+        flag(tr("Texture format lists", "纹理格式列表"),
+                tr("Tells the GPU driver which formats each texture is read as, so it can keep textures compressed in memory "
+                        + "(UBWC on Adreno, AFBC on Mali): maybe less GPU time. On by default; off is the old way, to compare the GPU time. "
+                        + "Takes effect on the next start.",
+                        "告诉 GPU 驱动每个纹理会以哪些格式读取，使其能在内存中保持压缩（Adreno 的 UBWC、Mali 的 AFBC），可能降低 GPU 耗时。"
+                        + "默认开启；关闭即旧方式，可用于对比 GPU 耗时。下次启动生效。"),
+                "no_format_lists", true);
+        header(tr("HUD probe", "HUD 探测"));
+        note(tr("For mapping the game's HUD: leaves out a run of the frame's draws so you can see what disappears. "
+                + "Take a trace (the capture button) to see what each numbered draw is. Needs the HUD on screen.",
+                "用于定位游戏 HUD：不绘制每帧中的一段绘制调用，观察哪些画面元素消失。通过截取跟踪（截图按钮）可查看每个编号的绘制内容。需要屏幕上显示 HUD。"));
+        number(tr("Skip the last draws", "跳过末尾绘制数"), tr("How many of the frame's last draws to keep drawn before the run that is left out. The HUD is drawn "
+                + "at the very end of the frame, so start at 0.", "在被隐藏的区间之前，保留绘制的末尾绘制数量。HUD 在每帧的最后绘制，所以从 0 开始。"),
+                0, 1995, 5, "", () -> tailValue(0), v -> setTail(v, tailValue(1)));
+        number(tr("Hide how many", "隐藏数量"), tr("How many draws in a row to leave out, counted back from there. 0 turns the probe off.", "从该处向前连续隐藏的绘制数量。0 为关闭。"),
+                0, 60, 1, "", () -> tailValue(1), v -> setTail(tailValue(0), v));
         header(tr("Log", "日志"));
         flag(tr("Detailed log", "详细日志"),
                 tr("Writes much more to log.txt (every draw's state, textures…). Slower: only for a report.", "将每次绘制的状态、纹理等写入 log.txt，会降低性能。仅建议在收集报告时开启。"),
@@ -902,10 +1113,10 @@ final class SettingsMenu {
                     new String[] {tr("Auto", "自动"), tr("On", "开"), tr("Off", "关")}, new String[] {null, "count_check", "no_count_check"});
         if (gpu.mali())
             exclusive(tr("Subgroups under 32", "小于 32 的子组"),
-                    tr("Subgroup operations on GPUs whose subgroups are under 32 (Mali: 16). Auto: on with PanVK and with "
-                            + "ARM's driver on GPUs without draw-indirect-count (Dimensity 720), where the ground goes "
-                            + "missing without them; off with newer ARM drivers, where they stalled the GPU. Quad swaps for the game's derivatives stay on "
-                            + "either way.", "在小于 32 通道的子组上使用子组操作。自动模式对 PanVK 及缺少 draw-indirect-count 的 ARM 驱动启用，以避免地面消失；新版 ARM 驱动上关闭以防 GPU 停滞。计算导数用的四元组交换始终启用。") + next,
+                    tr("Subgroup operations on GPUs whose subgroups are under 32 (Mali: 16). Auto: on with PanVK; off with "
+                            + "ARM's drivers, where they stalled the GPU on newer ones and left scenes unlit on older ones "
+                            + "(Dimensity 720), which only get them back with GPU occlusion culling turned on. Quad swaps for "
+                            + "the game's derivatives stay on either way.", "在小于 32 通道的子组上使用子组操作。自动模式对 PanVK 启用；ARM 驱动上关闭（新版会导致 GPU 停滞，旧版如天玑 720 会导致场景缺少光照），旧版仅在开启 GPU 遮挡剔除时启用。计算导数用的四元组交换始终启用。") + next,
                     new String[] {tr("Auto", "自动"), tr("On", "开"), tr("Off", "关")}, new String[] {null, "short_subgroups", "no_short_subgroups"});
         header(tr("Driver workarounds", "驱动兼容选项"));
         if (gpu.adreno()) {
@@ -1023,12 +1234,12 @@ final class SettingsMenu {
     private void buildTouch() {
         header(tr("Touch controls", "触控"));
         toggle(tr("On-screen controls", "显示虚拟手柄"),
-                tr("The buttons and sticks over the game. Off, only the gear stays, to come back here.", "在游戏画面上显示按键和摇杆。关闭后保留齿轮按钮，可从那里重新打开设置。"),
+                tr("The buttons, sticks and the gear over the game. Off, they are all hidden: Back opens the settings.", "在游戏画面上显示按键、摇杆和齿轮按钮。关闭后全部隐藏，可用返回键打开设置。"),
                 () -> cfg.touchOn ? 1 : 0, v -> cfg.touchOn = v != 0);
         number(tr("Opacity", "不透明度"), tr("How much of the game shows through the controls.", "调整透过控件看到游戏画面的程度。"), 20, 100, 5, " %", () -> cfg.opacity, v -> cfg.opacity = v);
         number(tr("Size", "大小"), tr("All controls at once. Each one also has its own, in Edit layout.", "统一调整所有控件大小。可在「编辑布局」中单独调整各个控件。"), 60, 160, 5, " %", () -> cfg.size,
                 v -> cfg.size = v);
-        choice(tr("Vibration", "振动"), tr("A short tap when a control is pressed.", "按下控件时给予短暂的振动反馈。"),
+        choice(tr("Touch vibration", "触控振动"), tr("A short tap of the phone when an on-screen control is pressed. (The controller's is under Controller.)", "按下屏幕控件时手机的短暂振动。（手柄振动在「实体手柄」中设置。）"),
                 new String[] {tr("Off", "关"), tr("Light", "弱"), tr("Medium", "中"), tr("Strong", "强")},
                 () -> cfg.vibration, v -> {
                     cfg.vibration = v;
@@ -1060,7 +1271,7 @@ final class SettingsMenu {
                     activity.startEditing();
                 });
         action(tr("Export layout", "导出布局"), tr("Saves the whole touch layout to a file: where each control is, its look and pictures, "
-                + "and the combos with their controller buttons. To keep it, or give it to someone.", "将所有控件的位置、外观、图片，以及组合键和实体手柄绑定保存到文件。"), () -> {
+                + "and the added buttons. To keep it, or give it to someone.", "将所有控件的位置、外观、图片，以及添加的按键保存到文件。"), () -> {
                     dialog.dismiss();
                     activity.exportLayout();
                 });
@@ -1083,22 +1294,6 @@ final class SettingsMenu {
                     + "in Edit layout, or turn camera swipe on.", "右摇杆已隐藏，滑动视角也已关闭。若要用触屏转动镜头，请在编辑布局中显示右摇杆，或开启滑动视角。"));
     }
 
-    private void buildCombos() {
-        header(tr("Combos", "组合键"));
-        note(tr("A combo presses several buttons at once: with its button on the screen, or with one (or two) of the controller's. "
-                + "The layout editor's Add and Copy as a new button make combos too, so every added button can be fired "
-                + "from a controller.", "组合键可同时按下多个按键，用触屏或手柄上的一至两个按键触发。布局编辑器中添加或复制的按键也可在此绑定。"));
-        for (int i = 0; i < Controls.COMBOS; i++) {
-            final int k = i;
-            String value = cfg.combo[k] == 0 ? tr("None", "无")
-                                             : Controls.names(cfg.combo[k]) + (cfg.comboPad[k] != 0
-                                                       ? tr("  ·  pad: ", "  ·  手柄：") + Controls.names(cfg.comboPad[k]) : "")
-                                                       + (cfg.comboKey[k] != 0 ? tr("  ·  key: ", "  ·  键位：") + Controls.keyName(cfg.comboKey[k]) : "");
-            row(cfg.comboName(k), value, tr("Choose the buttons it presses and, if you like, the controller button that does it.", "选择要同时按下的按键，也可指定触发它的实体按键。"), v -> editCombo(k), false);
-        }
-
-    }
-
     private void buildController() {
         header(tr("Controller", "实体手柄"));
         number(tr("Dead zone", "死区"), tr("How far a controller stick moves before it counts (both sticks).", "实体手柄左右摇杆离开中心多远后开始响应。"), 0, 40, 1, " %",
@@ -1111,6 +1306,49 @@ final class SettingsMenu {
                         + "triggers on Z/RZ) on many generic ones. Change it if the camera won't move or moves on its own.", "选择读取右摇杆的轴。自动模式下，Android 和 Xbox 手柄使用 Z/RZ，部分通用手柄使用 RX/RY。镜头不动或自行移动时可调整。"),
                 new String[] {tr("By controller", "按手柄识别"), "Z / RZ", "RX / RY"}, () -> cfg.rightAxes,
                 v -> cfg.rightAxes = v);
+
+        toggle(tr("Hide touch controls when a controller is connected", "连接手柄时隐藏触控按键"),
+                tr("The on-screen buttons and sticks go away while a controller is connected and come back when it's unplugged. "
+                        + "Touch the screen to bring them back meanwhile. The gear stays.",
+                        "连接手柄时隐藏屏幕按键和摇杆，拔出后恢复。期间触摸屏幕可临时显示。齿轮按钮保留。"),
+                () -> cfg.hideOnPad ? 1 : 0, v -> cfg.hideOnPad = v != 0);
+        String padName = GameActivity.controllerConnected();
+        note(padName != null ? tr("Connected now: ", "当前已连接：") + padName
+                             : tr("No controller is connected right now.", "当前未连接手柄。"));
+
+        header(tr("Haptic feedback", "手柄震动"));
+        number(tr("Strength", "强度"), tr("How strongly the controller vibrates, as a share of the game's own vibration: 100 is as the game "
+                + "asks, 0 turns it off. Raise it if your controller's motors feel weak.", "手柄震动相对于游戏原始震动的强度：100 为游戏原值，0 为关闭。若手柄马达偏弱可调高。"),
+                0, 200, 10, " %", () -> cfg.rumble, v -> cfg.rumble = v);
+        toggle(tr("Vibrate the phone", "手机震动"), tr("When no controller with a motor is connected, play the game's vibration on the phone itself.", "未连接带马达的手柄时，用手机自身播放游戏的震动。"),
+                () -> cfg.rumblePhone ? 1 : 0, v -> cfg.rumblePhone = v == 1);
+        action(tr("Test vibration", "测试震动"), tr("A short pulse on the connected controller at this strength.", "以当前强度让已连接的手柄短暂震动一下。"), () -> {
+            if (!activity.rumbleTest())
+                android.widget.Toast.makeText(activity, tr("No controller with a vibration motor found.", "未找到带震动马达的手柄。"),
+                        android.widget.Toast.LENGTH_SHORT).show();
+        });
+        note(tr("Needs a controller Android can vibrate: wired and many Bluetooth ones, and on Android 12 and up the Xbox and "
+                + "PlayStation pads with both motors. The phone's own vibration for the touch controls is under Touch controls.",
+                "需要 Android 能驱动震动的手柄：有线手柄、多数蓝牙手柄；Android 12 及以上还支持 Xbox / PlayStation 双马达手柄。触控时手机自身的振动在「触控」中设置。"));
+
+        header(tr("Motion controls", "体感操控"));
+        toggle(tr("Gyro aiming", "体感瞄准"), tr("Use the phone's gyroscope as the console controller's motion sensor, for the game's gyro aiming "
+                + "(turn on gyro in the game's own options too). Hold the phone with both hands in landscape.",
+                "将手机陀螺仪作为主机手柄的体感传感器，用于游戏的体感瞄准（需同时在游戏内选项中开启体感）。请双手横向握持手机。"),
+                () -> iniInt("gyro", 0, 1, 0), v -> ini.set("gyro", String.valueOf(v)));
+        number(tr("Gyro sensitivity", "体感灵敏度"), tr("How far the view turns for a given turn of the phone. 100 is one to one.", "手机转动时视角的转动幅度，100 为一比一。"),
+                25, 300, 25, " %", () -> iniInt("gyro_sensitivity", 25, 300, 100), v -> ini.set("gyro_sensitivity", String.valueOf(v)));
+        number(tr("Gyro dead zone", "体感死区"), tr("Turns slower than this are ignored, so the hand's tremor doesn't drift the view.", "低于此速度的转动会被忽略，避免手抖带动视角。"),
+                0, 100, 5, " %", () -> iniInt("gyro_deadzone", 0, 100, 13), v -> ini.set("gyro_deadzone", String.valueOf(v)));
+        number(tr("Gyro smoothing", "体感平滑"), tr("Evens out jerky motion. More is steadier but a little slower to answer.", "使抖动的动作更平稳。数值越高越稳，但响应略慢。"),
+                0, 90, 10, " %", () -> iniInt("gyro_smoothing", 0, 90, 60), v -> ini.set("gyro_smoothing", String.valueOf(v)));
+        toggle(tr("Ignore knocks", "忽略撞击"), tr("Mutes the gyro for a moment when the phone is bumped, such as by pressing a clamped controller's trigger.", "手机受到撞击（如按下夹持手柄的扳机）时暂时屏蔽体感。"),
+                () -> iniInt("gyro_shock", 0, 1, 1), v -> ini.set("gyro_shock", String.valueOf(v)));
+        toggle(tr("Invert horizontal", "水平反向"), tr("Turn the view the other way when the phone turns left and right.", "手机左右转动时视角反向。"),
+                () -> iniInt("gyro_invert_yaw", 0, 1, 0), v -> ini.set("gyro_invert_yaw", String.valueOf(v)));
+        toggle(tr("Invert vertical", "垂直反向"), tr("Turn the view the other way when the phone tilts up and down.", "手机上下倾斜时视角反向。"),
+                () -> iniInt("gyro_invert_pitch", 0, 1, 0), v -> ini.set("gyro_invert_pitch", String.valueOf(v)));
+        note(tr("Needs a phone with a gyroscope. Changes apply within a second.", "需要带陀螺仪的手机。设置在一秒内生效。"));
 
         header(tr("Button mapping", "按键映射"));
         note(tr("Tap a Switch button, then press the controller button you want for it. Everything else keeps its usual "
@@ -1127,24 +1365,37 @@ final class SettingsMenu {
             build();
         }, false);
 
-        header(tr("Added buttons and combos", "自定义按键和组合键"));
-        note(tr("Any key of a controller or a keyboard can fire one of your added buttons or combos (Combos, and the layout "
-                + "editor's Add): while it's held the game gets all of its buttons. Tap one, then press the key.", "可以用手柄或键盘的任意键触发已添加的按键或组合键。点选一项后按下要绑定的键。"));
+        header(tr("Custom bindings", "自定义绑定"));
+        note(tr("A controller key (or two controller buttons held together) that presses one or several console buttons at "
+                + "once. These are the controller's own: they don't show on the screen and have nothing to do with the touch "
+                + "controls or their layout.", "用手柄的某个键（或同时按住两个手柄键）一次按下一个或多个 Switch 按键。这些仅属于手柄，不会显示在屏幕上，与触控及其布局无关。"));
         boolean any = false;
-        for (int i = 0; i < Controls.COMBOS; i++) {
-            if (cfg.combo[i] == 0) continue;
+        for (int i = 0; i < Controls.BINDS; i++) {
+            if (cfg.bindButtons[i] == 0) continue;
             any = true;
             final int k = i;
-            final String name = cfg.comboName(k);
-            row(name + "  (" + Controls.names(cfg.combo[k]) + ")", cfg.comboKey[k] == 0 ? tr("None", "无") : Controls.keyName(cfg.comboKey[k]),
-                    tr("The controller or keyboard key that presses ", "选择用来触发此组合的手柄键或键盘键：") + Controls.names(cfg.combo[k]) + ".",
-                    v -> captureKey(name, cfg.comboKey[k], key -> {
-                        for (int j = 0; j < Controls.COMBOS; j++)
-                            if (cfg.comboKey[j] == key) cfg.comboKey[j] = 0;  // (one key, one of them)
-                        cfg.comboKey[k] = key;
-                    }), false);
+            row(cfg.bindName(k), bindValue(k), tr("Change the buttons it presses, or the controller key or buttons that fire it.", "更改要按下的按键，或触发它的手柄按键。"),
+                    v -> editBinding(k), false);
         }
-        if (!any) note(tr("None yet: make one in Combos, or with Add in Edit layout.", "尚无自定义按键。可在「组合键」或「编辑布局」中添加。"));
+        if (!any) note(tr("None yet.", "暂无。"));
+        action(tr("+ Add button / combo", "+ 添加按键 / 组合键"), tr("A new binding: pick the console buttons to press, then the controller key that does it.", "新建绑定：先选要按下的 Switch 按键，再选触发它的手柄按键。"), () -> {
+            int j = cfg.freeBind();
+            if (j < 0)
+                android.widget.Toast.makeText(activity, tr("All the slots are used: delete one first.", "槽位已满，请先删除一个。"),
+                        android.widget.Toast.LENGTH_SHORT).show();
+            else editBinding(j);
+        });
+    }
+
+    // What fires a custom binding, for its row in the list
+    private String bindValue(int k) {
+        StringBuilder sb = new StringBuilder();
+        if (cfg.bindKey[k] != 0) sb.append(tr("key: ", "键位：")).append(Controls.keyName(cfg.bindKey[k]));
+        if (cfg.bindPad[k] != 0) {
+            if (sb.length() > 0) sb.append("  ·  ");
+            sb.append(tr("pad: ", "手柄：")).append(Controls.names(cfg.bindPad[k]));
+        }
+        return sb.length() == 0 ? tr("not fired by anything yet", "尚未设置触发键") : sb.toString();
     }
 
     private String[] mappingNames() {
@@ -1478,8 +1729,8 @@ final class SettingsMenu {
             box.addView(pickRow(tr("Tap to hold", "点按锁定"), new String[] {tr("Off", "关"), tr("On", "开")}, () -> cfg.hold[k] ? 1 : 0, v -> cfg.hold[k] = v != 0,
                     tr("On: a tap presses it and keeps it pressed until the next tap (a small diamond shows it).", "点按一次保持按下，再点一次松开。小菱形表示已锁定。")));
             if (c.combo()) {
-                LinearLayout r = rowView(tr("Buttons and controller button", "按键组合及触发键"), text("›", 16, GOLD, false),
-                        tr("What it presses, and the controller button that does the same.", "设置要同时按下的按键，以及触发此组合的实体按键。"));
+                LinearLayout r = rowView(tr("Buttons it presses", "要按下的按键"), text("›", 16, GOLD, false),
+                        tr("What a touch of it presses. (A controller button for it: Settings → Controller → Custom bindings.)", "设置触摸它时同时按下的按键。（手柄按键请在「设置 → 实体手柄 → 自定义绑定」中设置。）"));
                 r.setOnClickListener(v -> {
                     d.dismiss();
                     editCombo(c.comboIndex());
@@ -1487,14 +1738,12 @@ final class SettingsMenu {
                 box.addView(r);
             } else {
                 LinearLayout r = rowView(tr("Copy as a new button", "复制为新按键"), text("›", 16, GOLD, false),
-                        tr("Adds another ", "添加一个新的 ") + Controls.label(c) + tr(" button (a combo of it alone: Settings → Combos, where a "
-                                + "controller button can fire it too).", "按键，可在「设置 → 组合键」中为其绑定实体按键。"));
+                        tr("Adds another ", "添加一个新的 ") + Controls.label(c) + tr(" button, for the touch screen only.", "按键，仅用于触屏。"));
                 r.setOnClickListener(v -> {
                     int j = cfg.freeCombo();
                     if (j < 0) return;
                     Controls.Ctl copy = Controls.Ctl.values()[Controls.Ctl.COMBO1.ordinal() + j];
                     cfg.combo[j] = cfg.buttons(c);
-                    cfg.comboPad[j] = 0;
                     float[] p = cfg.place[copy.ordinal()];
                     p[0] = Math.min(0.95f, cfg.place[k][0] + 0.06f);
                     p[1] = cfg.place[k][1];
@@ -1560,25 +1809,10 @@ final class SettingsMenu {
         return r;
     }
 
-    // ---- combo editor ---------------------------------------------------------------------------------------------------
+    // ---- combo editor (an added touch button) and binding editor (the controller's) -----------------------------------
 
-    void editCombo(int k) {
-        final Dialog d = new Dialog(activity);
-        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout box = new LinearLayout(activity);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(12), dp(16), dp(14));
-        box.setBackground(plate(PANEL, 2, 0));
-        TextView title = text(cfg.comboName(k), 20, GOLD, true);
-        title.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
-        box.addView(title);
-        box.addView(rule(RED, 2));
-        box.addView(rule(GREEN, 1));
-        box.addView(text(tr("The buttons it presses:", "同时按下的按键"), 14, DIM, false));
-
-        // buttons in rows of eight: tap one to add or remove it
-        final long[] mask = {cfg.combo[k]};
-        final long[] padMask = {cfg.comboPad[k]};
+    // The console buttons in rows of eight: tap one to add it to mask or take it away
+    private LinearLayout buttonChips(final long[] mask) {
         LinearLayout grid = new LinearLayout(activity);
         grid.setOrientation(LinearLayout.VERTICAL);
         LinearLayout line = null;
@@ -1601,34 +1835,44 @@ final class SettingsMenu {
             lp.setMargins(dp(3), dp(3), dp(3), dp(3));
             line.addView(chip, lp);
         }
-        box.addView(grid);
+        return grid;
+    }
 
-        // the controller button that fires it: one of Controls.PAD_TRIGGERS, picked from a drop-down
-        final TextView padValue = text("", 16, GOLD, false);
-        LinearLayout padRow = rowView(tr("Controller button", "手柄触发键"), padValue,
-                tr("While it is held, the game gets the combo's buttons instead of it.", "按住此键时，游戏收到组合中设置的按键。"));
-        Runnable showPad = () -> padValue.setText((padMask[0] == 0 ? tr("None", "无") : Controls.names(padMask[0])) + "  ▾");
-        showPad.run();
-        padRow.setOnClickListener(v -> {
-            int at = 0;
-            final String[] names = new String[Controls.PAD_TRIGGERS.length];
-            for (int i = 0; i < names.length; i++) {
-                if (Controls.PAD_TRIGGERS[i] == padMask[0]) at = i;
-                names[i] = Controls.PAD_TRIGGERS[i] == 0 ? tr("None", "无") : Controls.names(Controls.PAD_TRIGGERS[i]);
-            }
-            dropDown(tr("Controller button", "手柄触发键"), names, at, i -> {
-                padMask[0] = Controls.PAD_TRIGGERS[i];
-                showPad.run();
-            });
-        });
-        box.addView(padRow);
+    private void showDialog(Dialog d, LinearLayout box) {
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            DisplayMetrics m = activity.getResources().getDisplayMetrics();
+            w.setLayout(Math.min(dp(620), (int) (m.widthPixels * 0.85f)), ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    // An added touch button's buttons. Touch only: its controller button is a custom binding (Settings → Controller).
+    void editCombo(int k) {
+        final Dialog d = new Dialog(activity);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(14));
+        box.setBackground(plate(PANEL, 2, 0));
+        TextView title = text(cfg.comboName(k), 20, GOLD, true);
+        title.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
+        box.addView(title);
+        box.addView(rule(RED, 2));
+        box.addView(rule(GREEN, 1));
+        box.addView(text(tr("The buttons it presses:", "同时按下的按键"), 14, DIM, false));
+        final long[] mask = {cfg.combo[k]};
+        box.addView(buttonChips(mask));
+        box.addView(text(tr("For the touch screen only. A controller button that does this is a custom binding: Settings → Controller.",
+                "仅用于触屏。若要用手柄按键触发，请在「设置 → 实体手柄 → 自定义绑定」中添加。"), 13, DIM, false));
 
         LinearLayout buttons = new LinearLayout(activity);
         buttons.setPadding(0, dp(10), 0, 0);
         TextView clear = button(tr("Clear", "清除"), false);
         clear.setOnClickListener(v -> {
             cfg.combo[k] = 0;
-            cfg.comboPad[k] = 0;
             d.dismiss();
             changed();
             build();
@@ -1636,7 +1880,6 @@ final class SettingsMenu {
         TextView ok = button(tr("Save", "保存"), true);
         ok.setOnClickListener(v -> {
             cfg.combo[k] = mask[0];
-            cfg.comboPad[k] = mask[0] == 0 ? 0 : padMask[0];
             d.dismiss();
             changed();
             build();
@@ -1646,15 +1889,95 @@ final class SettingsMenu {
         buttons.addView(clear, half);
         buttons.addView(ok, new LinearLayout.LayoutParams(half));
         box.addView(buttons);
+        showDialog(d, box);
+    }
 
-        d.setContentView(box);
-        Window w = d.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            DisplayMetrics m = activity.getResources().getDisplayMetrics();
-            w.setLayout(Math.min(dp(620), (int) (m.widthPixels * 0.85f)), ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-        d.show();
+    // A custom binding of the controller (Settings → Controller): the console buttons it presses, and what fires it: a
+    // controller or keyboard key, and/or a pair of controller buttons held together. Nothing is written until Save.
+    void editBinding(int k) {
+        final boolean existing = cfg.bindButtons[k] != 0;
+        final Dialog d = new Dialog(activity);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(14));
+        box.setBackground(plate(PANEL, 2, 0));
+        TextView title = text(existing ? cfg.bindName(k) : tr("New binding", "新建绑定"), 20, GOLD, true);
+        title.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
+        box.addView(title);
+        box.addView(rule(RED, 2));
+        box.addView(rule(GREEN, 1));
+        box.addView(text(tr("The buttons it presses:", "同时按下的按键"), 14, DIM, false));
+        final long[] mask = {cfg.bindButtons[k]};
+        final long[] pad = {cfg.bindPad[k]};
+        final int[] key = {cfg.bindKey[k]};
+        box.addView(buttonChips(mask));
+
+        // a controller or keyboard key of any kind (pressed to pick it)
+        final TextView keyValue = text("", 16, GOLD, false);
+        LinearLayout keyRow = rowView(tr("Controller key", "手柄按键"), keyValue,
+                tr("Any key of a controller or keyboard: tap, then press it.", "手柄或键盘的任意键：点选后按下该键。"));
+        final Runnable showKey = () -> keyValue.setText((key[0] == 0 ? tr("None", "无") : Controls.keyName(key[0])) + "  ›");
+        showKey.run();
+        keyRow.setOnClickListener(v -> captureKey(tr("this binding", "此绑定"), key[0], picked -> {
+            key[0] = picked;
+            showKey.run();
+        }));
+        box.addView(keyRow);
+
+        // or a button (or two together) of the controller, from a drop-down
+        final TextView padValue = text("", 16, GOLD, false);
+        LinearLayout padRow = rowView(tr("Controller buttons", "手柄组合键"), padValue,
+                tr("One button, or two held together (L3 + R3, ZL + ZR…).", "单个按键，或同时按住两个（L3 + R3、ZL + ZR 等）。"));
+        final Runnable showPad = () -> padValue.setText((pad[0] == 0 ? tr("None", "无") : Controls.names(pad[0])) + "  ▾");
+        showPad.run();
+        padRow.setOnClickListener(v -> {
+            int at = 0;
+            final String[] names = new String[Controls.PAD_TRIGGERS.length];
+            for (int i = 0; i < names.length; i++) {
+                if (Controls.PAD_TRIGGERS[i] == pad[0]) at = i;
+                names[i] = Controls.PAD_TRIGGERS[i] == 0 ? tr("None", "无") : Controls.names(Controls.PAD_TRIGGERS[i]);
+            }
+            dropDown(tr("Controller buttons", "手柄组合键"), names, at, i -> {
+                pad[0] = Controls.PAD_TRIGGERS[i];
+                showPad.run();
+            });
+        });
+        box.addView(padRow);
+
+        LinearLayout buttons = new LinearLayout(activity);
+        buttons.setPadding(0, dp(10), 0, 0);
+        TextView remove = button(existing ? tr("Delete", "删除") : tr("Cancel", "取消"), false);
+        remove.setOnClickListener(v -> {
+            if (existing) cfg.removeBind(k);
+            d.dismiss();
+            changed();
+            build();
+        });
+        TextView ok = button(tr("Save", "保存"), true);
+        ok.setOnClickListener(v -> {
+            if (mask[0] == 0 || (key[0] == 0 && pad[0] == 0)) {
+                android.widget.Toast.makeText(activity, mask[0] == 0
+                        ? tr("Pick at least one button to press.", "请至少选择一个要按下的按键。")
+                        : tr("Pick a controller key or buttons that fire it.", "请选择触发它的手柄按键。"), android.widget.Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (key[0] != 0)
+                for (int j = 0; j < Controls.BINDS; j++)
+                    if (j != k && cfg.bindKey[j] == key[0]) cfg.bindKey[j] = 0;  // (one key, one of them)
+            cfg.bindButtons[k] = mask[0];
+            cfg.bindPad[k] = pad[0];
+            cfg.bindKey[k] = key[0];
+            d.dismiss();
+            changed();
+            build();
+        });
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, dp(46), 1);
+        half.setMargins(dp(4), 0, dp(4), 0);
+        buttons.addView(remove, half);
+        buttons.addView(ok, new LinearLayout.LayoutParams(half));
+        box.addView(buttons);
+        showDialog(d, box);
     }
 
     private void paintChip(TextView chip, boolean on) {
@@ -1744,6 +2067,10 @@ final class SettingsMenu {
     }
 
     private void buildMods() {
+        if (questsOpen && folder != null) {
+            buildQuests();
+            return;
+        }
         header(tr("Mods", "MOD"));
         if (GameActivity.luaBuild(activity)) {
             action(tr("MOD UI", "MOD 界面"), tr("Open script controls.", "打开 MOD 脚本的控制界面。"), () -> {
@@ -1806,6 +2133,20 @@ final class SettingsMenu {
                     })));
         }
 
+        header(tr("Custom quests", "自定义任务"));
+        List<QuestPacks.Pack> packs = QuestPacks.list(folder);
+        int quests = 0, on = 0;
+        for (QuestPacks.Pack p : packs)
+            for (QuestPacks.Quest q : p.quests) {
+                quests++;
+                if (p.on && q.on) on++;
+            }
+        action(tr("Quest Loader", "任务加载器"),
+                packs.isEmpty() ? tr("Custom quests made for Quest Loader (.json files), added from the files, an archive or a "
+                        + "folder. None yet.", "为 Quest Loader 制作的自定义任务（.json 文件），可从文件、压缩包或文件夹添加。目前没有。")
+                        : quests + tr(" quest(s) in ", " 个任务，") + packs.size() + tr(" pack(s), ", " 个任务包，") + on + tr(" on.", " 个已开启。"),
+                () -> openQuests(null));
+
         String buildId = ModFiles.buildId(folder);
         header(tr("Cheats", "金手指"));
         note(buildId != null
@@ -1837,6 +2178,113 @@ final class SettingsMenu {
             if (other > 0) note(m.name + ": " + other + tr(" cheat file(s) for another game version, not used.", "个其他游戏版本的金手指文件已跳过。"));
         }
         if (!any) note(tr("No cheats yet. Add a cheat file, or a mod with a cheats folder.", "尚无金手指。可添加金手指文件，或包含 cheats 目录的 MOD。"));
+    }
+
+    private void openQuests(String pack) {
+        questsOpen = true;
+        questPack = pack;
+        build();
+        scroll.scrollTo(0, 0);
+    }
+
+    // Quests load with the scripts: the runtime reloads them in place, else (no runtime yet) the next start does
+    private void questsChanged() {
+        activity.modsChanged(false, true);
+        build();
+    }
+
+    // Mods & cheats → Custom quests (QuestPacks): the packs, or one pack's quests
+    private void buildQuests() {
+        List<QuestPacks.Pack> packs = QuestPacks.list(folder);
+        QuestPacks.Pack open = null;
+        for (QuestPacks.Pack p : packs)
+            if (p.name.equals(questPack)) open = p;
+        if (open != null) {
+            buildQuestPack(open);
+            return;
+        }
+        questPack = null;
+        action(tr("‹ Back to mods", "‹ 返回 MOD"), tr("Mods & cheats.", "MOD 与金手指。"), () -> {
+            questsOpen = false;
+            build();
+            scroll.scrollTo(0, 0);
+        });
+        header(tr("Custom quests", "自定义任务"));
+        if (activity.restartPending)
+            action(tr("Restart to apply your changes", "重启以应用更改"),
+                    tr("The scripts aren't running yet, so the quests load when the game starts.", "脚本尚未运行，任务将在游戏启动时加载。"), this::askRestart);
+        note(tr("Quest Loader is built in: quests made for it on PC (.json files) work as they are. Each import is a pack; "
+                + "a .json goes in by what it holds, a quest or a spawn (placed in spawn/stage for you), and any other .json "
+                + "is left out. Changes here apply at once (the scripts reload), or at the next start before the scripts "
+                + "run; the MOD UI's Quest Loader section does the same while you play, as the PC window does. Quests that monster mods "
+                + "ship inside their own folders load with those mods and aren't listed here.",
+                "已内置 Quest Loader：PC 版的任务文件（.json）可直接使用。每次导入为一个任务包；程序按内容识别 .json：任务或刷怪点"
+                + "（自动放入 spawn/stage），其他 .json 不会导入。此处的更改立即生效（脚本重新加载），脚本运行前则在下次启动时生效；"
+                + "MOD 界面的 Quest Loader 栏可在游戏中即时开关、重新加载任务，与 PC 版窗口相同。怪物 MOD 自带的任务随该 MOD 加载，不在此列出。"));
+        flag(tr("Quest Loader in the MOD UI", "MOD 界面中的 Quest Loader"),
+                tr("A Quest Loader section in the MOD UI, like the PC plugin's window: Reload Quests, each quest on or off "
+                        + "at once, and the Quest Exporter (a game quest saved as a quest file, in exported_quests in the game "
+                        + "folder). Off: none of it runs unless there are quests. Takes effect on the next start.",
+                        "在 MOD 界面中显示 Quest Loader 栏，与 PC 插件窗口相同：重新加载任务、即时开关单个任务，以及任务导出（将游戏任务"
+                        + "保存为任务文件，位于游戏目录的 exported_quests）。关闭后，没有任务时不会运行。下次启动生效。"),
+                "no_quest_loader_ui", true);
+        String[] from = {tr("From files or an archive", "从文件或压缩包"), tr("From a folder", "从文件夹")};
+        action(tr("Add quests", "添加任务"),
+                tr("Quest files (.json), picked one or several at a time, a zip, 7z, RAR or TAR with them inside, or a "
+                        + "folder with its subfolders (spawn/stage and the like). Each import is one pack.",
+                        "任务文件（.json，可一次选择多个）、包含它们的 zip、7z、RAR、TAR 压缩包，或文件夹（含 spawn/stage 等子文件夹）。"
+                        + "每次导入为一个任务包。"),
+                () -> dropDown(tr("Add quests", "添加任务"), from, -1, i -> {
+                    dialog.dismiss();
+                    activity.importQuests(i == 1);
+                }));
+        java.util.Map<Long, List<String>> clashes = QuestPacks.clashes(packs);
+        for (java.util.Map.Entry<Long, List<String>> e : clashes.entrySet())
+            note(tr("Quest ", "任务 ") + e.getKey() + tr(" is in ", " 同时存在于 ") + android.text.TextUtils.join(", ", e.getValue())
+                    + tr(": only one of them reaches the counter. Turn the others off.", "：只有一个会出现在柜台，请关闭其他。"));
+        if (packs.isEmpty()) note(tr("No quest packs yet.", "尚无任务包。"));
+        for (QuestPacks.Pack p : packs) {
+            int on = 0;
+            for (QuestPacks.Quest q : p.quests) if (q.on) on++;
+            String what = p.quests.size() + tr(" quest(s), ", " 个任务，") + on + tr(" on", " 个开启")
+                    + (p.spawns > 0 ? ", " + p.spawns + tr(" spawn file(s)", " 个刷怪点文件") : "");
+            toggle(p.name, what + tr(". Turns the whole pack on or off.", "。开启或关闭整个任务包。"), () -> p.on ? 1 : 0, v -> {
+                if (!QuestPacks.setOn(p, v != 0))
+                    android.widget.Toast.makeText(activity, tr("Couldn't rename ", "无法重命名 ") + p.dir.getName(),
+                            android.widget.Toast.LENGTH_LONG).show();
+                questsChanged();
+            });
+            action(tr("    Quests in ", "    任务包内容：") + p.name, tr("Each quest on or off, or remove the pack.", "单独开启或关闭任务，或移除任务包。"),
+                    () -> openQuests(p.name));
+        }
+    }
+
+    private void buildQuestPack(QuestPacks.Pack p) {
+        action(tr("‹ All quest packs", "‹ 全部任务包"), tr("Custom quests.", "自定义任务。"), () -> openQuests(null));
+        header(p.name);
+        if (activity.restartPending)
+            action(tr("Restart to apply your changes", "重启以应用更改"),
+                    tr("The scripts aren't running yet, so the quests load when the game starts.", "脚本尚未运行，任务将在游戏启动时加载。"), this::askRestart);
+        toggle(tr("This pack", "此任务包"), tr("Off: none of its quests or spawns load.", "关闭后其中的任务和刷怪点都不会加载。"),
+                () -> p.on ? 1 : 0, v -> {
+                    QuestPacks.setOn(p, v != 0);
+                    questsChanged();
+                });
+        note(p.dir.getPath() + (p.spawns > 0 ? tr(". Spawn files: ", "。刷怪点文件：") + p.spawns + tr(", in spawn/stage.", "，位于 spawn/stage。") : "."));
+        for (QuestPacks.Quest q : p.quests)
+            toggle("[" + q.id + "] " + q.name, q.file.getName(), () -> q.on ? 1 : 0, v -> {
+                if (!QuestPacks.setOn(q, v != 0))
+                    android.widget.Toast.makeText(activity, tr("Couldn't rename ", "无法重命名 ") + q.file.getName(),
+                            android.widget.Toast.LENGTH_LONG).show();
+                questsChanged();
+            });
+        action(tr("Remove this pack", "移除此任务包"), tr("Deletes the pack's folder and its files.", "删除该任务包的目录及其文件。"),
+                () -> dropDown(tr("Delete ", "删除 ") + p.name + "?", new String[] {tr("Keep it", "保留"), tr("Delete it", "删除")}, -1, k -> {
+                    if (k == 1 && QuestPacks.delete(p)) {
+                        questPack = null;
+                        questsChanged();
+                    } else build();
+                }));
     }
 
     // ---- rows -----------------------------------------------------------------------------------------------------------
@@ -2086,12 +2534,12 @@ final class SettingsMenu {
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
         "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
-        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "bindless_arrays", "breadcrumbs",
+        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
-        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "model_detail_high", "model_detail_low",
+        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
         "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
-        "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "no_dynamic_shadows",
+        "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
         "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",
         "no_gpu_occlusion", "no_int_attribs", "no_lens_flare", "no_motion_blur", "no_quad_derivatives", "no_readback_copies",
         "no_return_mali", "no_return_qualcomm", "no_robust", "no_count_check", "no_safe_translation", "no_shadows", "no_short_subgroups",
@@ -2100,6 +2548,16 @@ final class SettingsMenu {
         "shadow_half", "shadow_quarter", "short_subgroups", "single_thread_pipelines", "small_object_culling",
         "texture_bias_1", "texture_bias_2", "tv_mode", "ultrawide", "verbose_log", "wide_view",
     };
+
+    // A number from mhr.ini within lo..hi (def when it isn't there or isn't a number)
+    private int iniInt(String name, int lo, int hi, int def) {
+        try {
+            final String v = ini.get(name);
+            if (v != null && !v.trim().isEmpty()) return Math.max(lo, Math.min(hi, Integer.parseInt(v.trim())));
+        } catch (NumberFormatException ignored) {
+        }
+        return def;
+    }
 
     private boolean has(String name) {
         return name != null && ini.on(name);
@@ -2199,5 +2657,13 @@ final class SettingsMenu {
     private int dp(int v) {  // (scaled by the menu size; 1 dp rules never vanish)
         float px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v * scale, activity.getResources().getDisplayMetrics());
         return v > 0 ? Math.max(1, Math.round(px)) : Math.round(px);
+    }
+
+    private static int parseInt(String v) {
+        try {
+            return Integer.parseInt(v.trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 }

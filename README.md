@@ -77,8 +77,8 @@ about the app itself are always welcome in the issues; just please don't share o
    that folder.
 4. Choose a **data folder**: where the port keeps your saves, the shader cache, `log.txt` and its settings. It can be any
    folder (*New folder here* makes one), or the game folder itself if you'd rather keep everything together.
-5. Press **Start game**. From then on the app starts the game directly; to change either folder, switch on
-   *Change folder* in the settings panel (see below) or open the app twice in a row (within ten seconds). Changing the
+5. Press **Start game**. From then on the app starts the game directly; to change either folder, open the app
+   twice in a row (within ten seconds). Changing the
    data folder copies your saves and settings to the new one (the old copy stays until you delete it).
 
 **Two copies on one phone.** A clone of the app (or the AnTuTu / Ludashi build next to the normal one) can play Local Play
@@ -95,15 +95,11 @@ benchmark first if you have it (same package name). Build one yourself with
 Saves, the shader cache and `log.txt` are written into the data folder. The first time you visit each place the game
 may stutter while its shaders are translated and compiled; they are cached for the next time.
 
-## Controls and the settings panel
+## Controls and settings
 
 - **Controllers are read by position.** Whatever is printed on them, the bottom face button is B, the right one A, the
   top one X and the left one Y, as on the game's own console. That goes for a handheld's built-in controls and for any
   pad over USB or Bluetooth (a DualSense, for example).
-- **Settings panel.** Swipe in from the right edge of the screen (the system's back gesture, the one that shows an arrow)
-  and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered) and *Change
-  folder*, which brings the folder screen back the next time you open the app. The same swipe, a tap outside the panel
-  or a few seconds without touching it hide it again.
 - **Touch controls.** A full controller on the screen, laid out like a traditional one: both sticks, the D-pad, A B X Y,
   L R ZL ZR, − and +, and L3 / R3 (also a short tap on a stick, without moving it). A finger can slide from one button to
   the next. The right stick is hidden by default: dragging on the game (camera swipe) turns the camera instead. A tap that
@@ -118,14 +114,22 @@ may stutter while its shaders are translated and compiled; they are cached for t
     cut to the control's shape or in its own shape, where only the picture itself takes touches. A stick's picture is
     its knob, and its shape is its base's. Buttons and the menu also get a shape (circle, rounded square, square), an
     icon and your own label, and buttons *Tap to hold* (a tap keeps it pressed until the next tap). *Add* makes a new button and *Copy as a new button* another of a console button;
-    both are combos, so a controller button can fire them too. *Grid* shows a grid and snaps what you drag to it.
+    both are touch-only buttons. *Grid* shows a grid and snaps what you drag to it.
   - *Export layout* / *Import layout:* the whole touch layout in a `.zip` (`layout.json` and the pictures), to keep or
     to share; places are fractions of the screen, so it fits another phone.
-  - *Combos:* up to eight. Each presses several buttons at once (A+X, say, or a stick direction: LS↑ holds the left
-    stick all the way up), from its own button on the screen and, if you
-    choose one, from a controller button or a pair of them (L3, −+R…). One of a single button is called *Button n* and
-    looks like that button; one of several, *Combo n*. Under *Controller → Added buttons and combos* each can also get
-    any key of a controller or a keyboard.
+  - *Added buttons:* up to eight, made with *Add* or *Copy as a new button* in the layout editor. Each presses one or
+    several buttons at once (A+X, say, or a stick direction: LS↑ holds the left stick all the way up) when you touch it.
+    One of a single button is called *Button n* and looks like that button; one of several, *Combo n*. They are for the
+    touch screen only; a controller button that does the same is a *custom binding* (under *Controller*).
+  - Android's Back (the button, or the swipe from the left edge) always opens the settings, as in other emulators, so
+    they stay reachable with the on-screen controls off. A controller's own Back key is −.
+  - *Haptic feedback* (under Controller): the game's vibration on the controller's motors, with a *Strength* from 0
+    (off) to 200 % (100 is as the game asks) and a *Test vibration* button. Needs a controller Android can vibrate; with
+    two motors (Android 12 and up) the game's low band goes to the first and the high band to the second.
+  - *Custom bindings* (under Controller): *+ Add button / combo* makes a binding of the controller's own, up to sixteen:
+    pick the console buttons it presses, then any key of a controller or a keyboard and/or a pair of controller buttons
+    (L3 + R3…) that fires it. They are kept apart from the touch layout and never drawn on the screen. Bindings set on
+    added buttons by an older version are copied here the first time it runs.
   - *Controller:* the sticks' dead zone, how far an analog trigger travels before it is ZL / ZR, and where the right stick
     is read from. *By controller* picks Z/RZ or RX/RY from the axes each pad says it has, with triggers on LTRIGGER /
     RTRIGGER, BRAKE / GAS or Z/RZ, so Xbox, DualSense and generic pads all work. The log says what it chose for each pad.
@@ -146,14 +150,20 @@ with adb); changing that setting in the menu moves it into the ini.
 
 | Name | Effect |
 |---|---|
-| `lsfg/` | Frame generation (Lossless Scaling's LSFG) to show ~60 fps. Needs **your own** `Lossless.dll` from the Windows app *Lossless Scaling* (sold on Steam): import it in Settings → Frame generation or on the start screen's GPU driver page (it's copied into the app), or copy it into that `lsfg` folder or to `Download/Lossless.dll`. Not included here. Read at start-up. Its flow scale (how finely it follows motion) is 25 % by default; `lsfg_flow_50` / `lsfg_flow_100` (Settings → Frame generation → Quality Preset) are sharper and heavier. |
+| `lsfg/` | Frame generation (Lossless Scaling's LSFG) to show ~60 fps. Needs **your own** `Lossless.dll` from the Windows app *Lossless Scaling* (sold on Steam): import it in Settings → Frame generation or on the start screen's GPU driver page (it's copied into the app), or copy it into that `lsfg` folder or to `Download/Lossless.dll`. Not included here. It has to be the DLL of Lossless Scaling's **lsfg-vk beta branch** (Steam: Lossless Scaling → Properties → Betas): the usual one only has the shaders as Direct3D bytecode, and the game then says so in the log and uses the built-in generator. Read at start-up. Its flow scale (how finely it follows motion) is 25 % by default; `lsfg_flow_50` / `lsfg_flow_100` (Settings → Frame generation → Quality Preset) are sharper and heavier. |
 | `lsfg/motion.*`, `shaders/fg_*.comp` | The built-in frame generator: no Lossless.dll, plain Vulkan 1.1 compute. Dense optical flow both ways (A to B and B to A) by inverse search, the method of Kroeger et al., *Fast Optical Flow using Dense Inverse Search* (ECCV 2016): a luma pyramid from a quarter of the picture down to 1/32, 8x8 patches every 4 texels refined by Lucas-Kanade against the template's own gradients, then densified per texel by how well each patch fits there. The picture between follows both flows back, uses a forward-backward check to tell covered from uncovered areas and takes those from the frame that sees them, and keeps still pixels such as the HUD unwarped; bicubic samples. Quality Preset (Settings → Frame generation, the same `lsfg_flow_50` / `lsfg_flow_100` switches as LSFG's flow): the finest flow level at 1/4 of the picture (Light, default), 1/3 (Balanced) or 1/2 (Sharp). Used when there's no DLL or Lossless's chain can't run on the GPU, or always with `fg_builtin` (Settings → Frame generation → Generator). Turned on with `lsfg`, as before. |
 | `fg_target_60`, `fg_target_90`, `fg_target_120` | Adaptive frame generation (Settings → Frame generation → Target): instead of one generated picture per real frame, as many as reach the target (up to three), placed evenly between the real ones (at 1/3 and 2/3, say), never more than the screen's refreshes between two real frames. A new multiplier has to hold for 15 real frames before it's used. With Lossless Scaling's generator each extra picture waits for the one before on the GPU; the built-in one only redoes its last pass. Applies at once. |
 | `resolution_240`, `resolution_360`, `resolution_432`, `resolution_480`, `resolution_576`, `resolution_648`, `resolution_720` | Base resolution of the 3D scene: 427x240 (the lowest, for the weakest GPUs; FSR helps the upscale), 640x360, 768x432, 854x480 (lower, for weak GPUs), 1024x576, 1152x648 or 1280x720 instead of the game's 960x540 (720p fills the whole 720p picture, with no scaling inside the game). In docked mode, the same ratios of the docked scene. Live. |
-| `aspect_4_3`, `aspect_21_9`, `aspect_16_10`, `aspect_stretch` | Aspect ratio, like Eden's: the picture in the largest rectangle of that shape on the screen, centred, black around it. None of them: 16:9, the game's own (black bars at the sides on a long phone). `aspect_stretch` fills the screen. Display → Aspect ratio. Live. |
+| `aspect_4_3`, `aspect_21_9`, `aspect_16_10`, `aspect_stretch` | Aspect ratio: the picture in the largest rectangle of that shape on the screen, centred, black around it; `aspect_stretch` fills the screen. None of them: 16:9, the game's own (black bars at the sides on a long phone). With Render at the chosen shape on (the default) the game renders at that shape itself from its next start, with more of the world at the sides and the HUD at its own shape; off, its 16:9 picture is stretched to it. Display → Aspect ratio. |
+| `no_native_aspect` | Display → Render at the chosen shape → Off: the aspect ratio changes nothing in the game (no wider window, camera or HUD changes) and only stretches or boxes its 16:9 picture, HUD included. Read at start-up. |
 | `dock_mode` | Docked mode: the game believes it's on the dock (1080p TV picture, about twice the pixels, and the controls as player 1's Pro Controller). For strong GPUs. Read at start-up. |
-| `no_dynamic_resolution` | Keeps the scene at the base resolution (no dynamic resolution). Live. |
+| `no_dynamic_resolution`, `dynres_wide` | Settings → Resolution → Dynamic resolution. Standard (neither): when the GPU can't finish a frame in time the scene goes down in steps to 73 % of the base resolution, starting at full. Wide (`dynres_wide`): nine steps down to 50 %, starting at the lowest after every load and climbing while the GPU keeps up, for weak phones that sit at the floor of the standard range (from a fork by Yamiel78). Off (`no_dynamic_resolution`): always the base. Live. |
 | `no_fsr` | Plain linear scaling to the screen instead of FSR 1. Live. |
+| `full_res_swapchain` | The swapchain at the screen's own size. By default its short side is at most 1080 (a 1440p screen gets 2400x1080 and the display scales it up for free), which cuts the cost of FSR, the picture filter and presenting on high-resolution screens. Read when the window is made. |
+| `fsr_copy` | FSR's sharpening (RCAS) as before: into an image of its own, then copied to the swapchain with a full-screen clear for the bars. By default it's drawn straight into the swapchain image (one pass less, no copy, no clear). Read when FSR starts. |
+| `picture_filter` | Picture filter over the finished frame (and frame generation's), before it's scaled to the screen: 1 Balanced, 2 Sharpen, 3 Clarity, 4 Vivid, 5 Cinematic, 6 Bright, 7 Warm, 8 Cool (Settings → Resolution → Picture filter; off by default, nothing runs then). The old `filter = 1..11` (Winlator's presets) is read as the nearest of these until the menu sets this. Live. |
+| `filter_strength` | The filter's strength, 0 to 100 (65 by default; the menu has Light 35, Medium 65, Strong 100). Live. |
+| `no_quest_loader_ui` | No Quest Loader section in the MOD UI (reload, quests on and off, exporter); with no quests, the Quest Loader doesn't run at all. Next start. |
 | `no_hud_frametime`, `no_hud_cpu`, `no_hud_gpu`, `no_hud_ram`, `no_hud_shaders` | Performance overlay lines under the FPS counter (Settings → Picture → Performance overlay), all on unless switched off here, each on its own: frame time and 1 % low, the game's CPU use, GPU load (where the phone lets apps read it: kgsl or `/sys/kernel/gpu`), the game's RAM and the phone's, pipelines being built. With any on, the counter is a small box that also shows the real fps under frame generation. Live. |
 | `sync_astc` | On Mali (BC textures stored as ASTC), a big texture level that isn't in the ASTC cache yet is encoded by a background thread instead of inside the frame, and drawn from its next smaller mip until it's ready (a moment of blur instead of a freeze, the first time a monster's or effect's textures load). This switch encodes them in the frame, as before. Live. |
 | `no_robust` | On Mali, robust buffer access is on by default: a shader reading past the end of a buffer gets 0 instead of a GPU page fault (`GROUP_ERROR_FATAL` in the log), which on Mali drops the whole batch of work and leaves black or magenta screens. This turns it off (Settings → Debug → Driver workarounds). `robusto` turns it on on other GPUs. At start-up. |
@@ -165,7 +175,6 @@ with adb); changing that setting in the menu moves it into the ini.
 | `touch_gpu` | Draw controls with the GPU (Settings → Display): the touch controls and the capture button drawn by the GPU through Android's RenderThread (`1`), or by the CPU (`0`). Mali's GLES driver crashed on that thread while hunting (the game itself runs on Vulkan and was fine), so without it they're drawn by the CPU on MediaTek and Exynos chips and by the GPU elsewhere. Next start. |
 | `tight_barriers` | Skip empty GPU barriers (Settings → Performance, off by default): the full barriers with nothing recorded since the previous one (about half of the ~250 a frame) are skipped; each still drained the GPU on Turnip. Live. |
 | `barrier_bits` | Lighter GPU barriers (Settings → Performance, off by default). NVN's barrier carries bits: four order work (0x1 primitives, 0x2 fragments, 0x4 fragments of the same tile, 0x8 indirect data) and four only invalidate caches (textures, shader code, texture descriptors, ZCull). With this on, a barrier that orders only fragments (0x2/0x4 without 0x1 or 0x8) waits for the fragment stages instead of everything (on Turnip, a cache flush instead of a wait for idle), with a full one before the next compute dispatch to be safe; one that orders nothing is dropped (MH Rise sends none). In a hunt about half of the ~200 a frame are fragment-only. The performance profile's `perfil barreras de NVN` line counts the game's barriers by their bits and how many went fragment-only. Live. |
-| `fast_textures` | Speed over accuracy (Settings → Performance → Fast textures, off by default): set 1's textures cached by where the game keeps their handles, through texture uploads; CPU-rewritten textures checked every other frame. Blood as big patches, magnified particles or a texture a frame late can come back. Live. |
 | `dynamic_state`, `vertex_input_state` | Extended dynamic state and vertex input dynamic state (Settings → Graphics → Extensions, shown only where the driver has `VK_EXT_extended_dynamic_state` / `VK_EXT_vertex_input_dynamic_state`; off by default). The first sets cull mode, front face, depth test/write/compare and the stencil test and ops per draw; the second the vertex attributes' formats and the streams' strides and step rates. Either way, far fewer pipelines to build and switch. At start-up. |
 | `no_adpf` | No Android performance hints (Android 13+: the frame's threads report their work each frame so the system raises the clocks in time). Live. |
 | `no_affinity` | Doesn't pin the frame's three threads to the fast cores (they're only pinned when the phone has at least three fast cores). Live. |
@@ -180,6 +189,7 @@ with adb); changing that setting in the menu moves it into the ini.
 | `shadow_half`, `shadow_quarter` | Shadow maps at half or a quarter of the game's own size (never below 256), through the game's own shadow setting (the PC version's shadow quality). Blurrier edges, much less GPU work. Live. MH Rise 16.0.1 only. |
 | `tess_accurate`, `no_tess` | Tessellation of the terrain (Effects → Tessellation). Neither (Fast): as isolines, the cheap way the port first drew it, most of the detail missing; on ARM's older drivers, whose compiler aborts the game on that, those draws are skipped instead. `tess_accurate`: in its domain, as the game means it (more GPU work). `no_tess`: those draws are skipped. Next start. |
 | `model_detail_low`, `model_detail_lowest`, `model_detail_min`, `model_detail_high` | Scales the game's mesh LOD rate (the PC version's mesh quality) by 0.75, 0.5, 0.25 or 1.5. Live. MH Rise 16.0.1 only. |
+| `draw_distance_75`, `draw_distance_50`, `draw_distance_33`, `draw_distance_25` | Render distance (Settings → Detail): how far small and medium objects stay drawn, as a share of the game's distance. It divides the renderer's SmallObjectCullingRatio (12 in the village, 11.2 in hunts), the screen size under which the culling pass drops an object, so twice the ratio is half the distance. Terrain and big monsters are too big on screen to be dropped. Live. MH Rise 16.0.1 only. |
 | `texture_bias_1`, `texture_bias_2` | The texture streamer skips one or two more of the largest mip levels (the game's TextureLoadLevelBias). Live. MH Rise 16.0.1 only. |
 | `60fps` | Unlocks 60 fps mode (needs a strong GPU: most phones won't hold it in hunts). |
 | `no_fps` | Hides the FPS counter (the same switch as in the settings panel). |
@@ -204,12 +214,13 @@ with adb); changing that setting in the menu moves it into the ini.
 | `astc_cache_in_data_folder` | Keeps the ASTC cache in `<data>/astc_cache/` instead of the app's own storage (slower to open through Android's shared storage, but it survives reinstalling and can be copied). Read at start-up. |
 | `no_gpu_bc` | On GPUs without BC textures (Mali, PowerVR), decodes BC1-BC5 on the CPU as before instead of with a compute shader. Live. |
 | `spirv_opt_compute` | On Mesa drivers (Turnip, PanVK), runs every compute shader through spirv-opt as before, not just those with a switch. That cost seconds of freeze the first time a new attack or effect appeared. Read when shaders are translated. |
+| `sync_spirv_opt` | Runs spirv-opt on a new compute shader with a switch where it's first used, as before, instead of on a background thread (meanwhile it runs with its plain translation). That froze the game for seconds, long enough for an online session to drop. Live. |
 | `no_readback_copies` | Without `use_return`, the port still returns to the game's memory the buffers the game fills with a GPU copy out of GPU-written data, which is how it reads results back on the CPU. MH Rise's occlusion test works that way: without it the CPU saw zeros and never drew endemic life or wirebugs (they could still be gathered). This switch turns that off. Graphics → Occlusion results. Live. |
 | `capture_button` | A floating button over the game: tap to capture a frame, hold to save the report, drag to move it. Debug → Capture button. Live. |
 | `no_deferred_clear`, `no_store_ops`, `no_area` | The render pass shortcuts, one each: a clear folded into the next pass as loadOp CLEAR; storeOp DONT_CARE for what isn't read again; the render area cut to what's drawn. Off, the pass loads, stores and covers everything. For flicker that only shows with tiled rendering (Turnip in GMEM on Adreno 8xx). Debug → Driver workarounds (Adreno). Live. |
 | `no_direct_mirrors` | A mirror the game rewrites whole frame after frame (MH Rise's 4 MB rings of per-frame data: two in the village at first, about eight after a quest) normally becomes direct after 8 such frames: three copies in memory the CPU writes and the GPU reads, used in turn, so a change is a memcpy into the one no submit in flight reads, with no staging, GPU copy or barriers. This keeps them as ordinary mirrors. Live (for mirrors made from then on). |
 | `no_mirrors_at_start` | The mirrors (GPU copies of game buffers the shaders read) that were used in the last frame are no longer checked and uploaded together at the start of each submit, but by the first draw that reads each one, as before. That closed the render pass open at that moment and put two full barriers around each upload: after a quest, with about ten 4 MB buffers rewritten every frame, the depth pre-pass was split five times. Live. |
-| `perf_stats` | The profile lines ("perfil …": where the port's CPU time goes) every 10 seconds, without the rest of `verbose_log`. Debug → Performance stats. Live. |
+| `perf_stats` | The profile lines ("perfil …": where the port's CPU time goes) every 10 seconds, without the rest of `verbose_log`. Debug → Performance stats. Live. Also, when it's on at start-up, an `[os] threads` line every 10 seconds: the ten busiest threads with their CPU (ms per second), how often each yields and how much of its time goes to yielding in a tight loop, to see whether the game spins a core while it waits. |
 | `no_return_mali` | On Mali GPUs (ARM's driver and PanVK), the impossible branch Eden leaves after a switch is written as a plain return instead of an "unreachable", as on Qualcomm's driver, so the compiler can't make assumptions from it in the skinning shaders. This puts the "unreachable" back. Read at start-up. |
 | `pack_half_fix`, `no_pack_half_fix` | On ARM's older Mali drivers (the ones without draw-indirect-count, like a Mali-G57's or G68's), a vertex shader's float-to-half conversions (packHalf2x16, and F2F.F16.F32) are built from integer operations: that driver's compiler failed on it ("LLVM ERROR: Cannot select" in the log) and closed the game mid-hunt. Newer Mali drivers keep the single instruction. `pack_half_fix` forces it on any Mali, `no_pack_half_fix` turns it off. Read at start-up. |
 | (no switch) | 24-bit depth on GPUs without it (AMD-based ones such as Samsung's Xclipse have no DEPTH24_STENCIL8): the image is made as 32-bit float depth instead. Without that, every pass with the game's main depth buffer failed to start and its draws were skipped. |
@@ -240,7 +251,7 @@ Settings, under **Multiplayer** in the settings panel (saved as text files in th
 |---|---|---|
 | Matchmaking key | `hub_key` | Players with the same key only see each other's hubs; empty, public. Only its SHA-256 is sent. |
 | Hub servers | `hub_servers` | One `host[:port]` per line; `#` in front keeps it in the list switched off. Missing: the default. `off`: none. |
-| Search hosts | `hub_hosts` | Other phones' `IP[:port]`, asked directly for their hub (same Wi-Fi, or a forwarded port). |
+| Search hosts | `hub_hosts` | Other phones' `IP[:port]`, asked directly for their hub (one the search doesn't find, or a forwarded port). Phones on the same Wi-Fi or hotspot find each other's hubs without it: the search broadcasts a probe to UDP port 39511, and a hub with the same matchmaking key answers. |
 | Port | `hub_port` | The port a created hub listens on for direct joins, TCP and UDP (default 39510, 0 off). |
 
 The hub servers' protocol is the one documented in MHGU for Android's `server/`; the client here is this port's own
@@ -319,6 +330,14 @@ Settings → **Saves** handles the save in the data folder's `save/`, which is i
   the same way, so a save of this version has to be there first: start the game, make a hunter and save once, then
   import (the backups count too). Don't copy the other release's files into `save/` by hand; the game crashes on them.
   When the imported save has its own hunter list (`data00-1.bin`), the old save's other hunter slots go as well.
+- **From the Microsoft Store (Game Pass) version**: its saves are encrypted in a way only that game opens, so it has to
+  write them plain first. With [REFramework](https://github.com/praydog/REFramework) on that game, put
+  [`tools/rise_save_plain.lua`](tools/rise_save_plain.lua) in its `reframework/autorun/`, open the REFramework menu →
+  Script Generated UI → **Rise: save without encryption**, press the button (type and platform go to None) and let the
+  game save (a quest, or an option changed). Then copy the save out of the Store's container with a save tool and import
+  it here as it is: its names (`SaveData001Slot`, `SaveData00-1`, `SS1_SaveData001Slot`...) are read as Steam's, and
+  the plain files have the PC version's layout, so they're converted like a Steam save. A save still encrypted is
+  turned down with that explanation.
 - **Export for Steam**: the save converted to the PC version's, photos included, in `win64_save/`, to copy into Steam's
   `...\1446780\remote\win64_save` (with the game closed, and Steam Cloud off for it, or it may bring the old one back).
   It's encrypted for the account under **Steam account**.
@@ -328,12 +347,16 @@ Settings → **Saves** handles the save in the data folder's `save/`, which is i
   Started in the port and never played on PC? Start the PC game once on that Steam account, make a character and save,
   then pick that save here. Until an account is set, the Steam export comes out unencrypted, for a save editor such as
   [ree-save-editor](https://github.com/kvasszn/ree-save-editor) to encrypt.
+  Without a Steam save of yours to fill, what only the PC version has (its options, key bindings, DLC list, external
+  quests) is added with the values a new PC save starts with.
 - **Convert a save**: the same conversions into a zip, without touching the port's save.
 
 The two versions don't have quite the same fields, and the game lays its data out counting from the start of the file,
 which isn't the same on each, so a converted save is rebuilt rather than copied: the other platform's save gives the
 layout (this port's own save going to the Switch, the last Steam save imported going to Steam) and the converted one
-gives every value both have. Have a save of your own on the target side for the best result.
+gives every value both have. Have a save of your own on the target side for the best result. What belongs to the platform rather than the
+hunter (network and guild card IDs, the Switch's NSA ID, the confirm button, platform quests, followers) stays the target
+save's. Every album group comes across (`SS1_*`, `SS2_*`...), not only the photos.
 
 ## Credits
 
@@ -344,7 +367,16 @@ The Lua scripting for mods, PC mod import (resource and Lua mods, zip, rar and 7
 for blood splashes turning into big patches and some collision particles drawn hugely magnified come from
 [yun-wulian](https://github.com/yun-wulian)'s fork, [yun-wulian/mhrise-recomp](https://github.com/yun-wulian/mhrise-recomp)
 (its commits up to 2026-11-22, merged with their history). Their NVN/Vulkan resource work behind those fixes came
-with it.
+with it. From their later work (to 2026-11-30): Lua hooks on methods that share one entry with a plain return, the
+touch controls refresh rate setting, the app declared as a game to Android, the fix for draws skipped while their
+shader translates (taken here for the passes not drawn every frame, so the common case stays smooth), and the reuse of
+mixed vertex copies behind their Narwa and Buddy Plaza fix (here for this renderer's vertex gathering).
+
+The picture filters (`shaders/filters.comp`) are the port's own; their sharpening is AMD FidelityFX CAS's
+contrast-adaptive filter (MIT).
+
+Custom quests use the file format of Fexty's [Quest Loader](https://github.com/Fexty12573/RiseQuestLoader) and load
+the way it loads them (written again here on the Lua runtime, not its code).
 
 Textures as ASTC converts BC2/BC3 blocks whose alpha is a single value straight to ASTC, without the encoder, after the
 same idea in GameNative's Mesa wrapper (MIT), and encodes the other big ones on the GPU as they load, as that wrapper's
@@ -371,9 +403,8 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   Las partidas y la caché de shaders se guardan en esa misma carpeta.
 - Funciona en móviles en general: Adreno (driver de Qualcomm o Turnip), Mali (driver de ARM o PanVK), Xclipse y
   PowerVR. Empezó como el port de IamWilmar para la Retroid Pocket 5 y la Flip 2.
-- Los mandos se leen por posición, por USB o Bluetooth, y hay controles táctiles con editor. Deslizando un dedo desde el borde derecho de
-  la pantalla sale un panel de ajustes, con el interruptor del contador de FPS y el de volver a elegir la
-  carpeta. Con la carpeta ya elegida, la app abre el juego directamente.
+- Los mandos se leen por posición, por USB o Bluetooth, y hay controles táctiles con editor. Con la carpeta ya elegida, la app abre el juego
+  directamente; para cambiarla, abre la app dos veces seguidas (en menos de diez segundos).
 - Proyecto de fans, gratis (las donaciones son opcionales y no desbloquean nada), sin relación con el fabricante de la consola ni
   con Capcom.
 
@@ -390,6 +421,18 @@ Settings → **Mods & cheats** does the same from the app: **Add a mod (.zip)** 
 finds the `romfs`/`cheats` folders inside, or a bare `natives/...` tree), and each mod gets an on/off row and can be
 removed. `exefs` patches aren't used.
 
+PC resource mods are converted to the Switch game's formats when they're added, whether loose (`natives/STM/...`) or
+packed for Fluffy Mod Manager (`re_chunk_000.pak.patch_00y.pak`). A `.pak` that isn't in a `romfs` folder is checked
+against the game first: one holding Switch game files goes in as it is, and when its files tell neither way the app
+asks whether it's a PC or a Switch mod. Converted mods and those get the patch numbers
+after the game's own, renumbered at each start so they never clash. A `.pak` only keeps hashes of its file names, so the
+first `.pak` mod downloads the PC game's file list (`mhrisePC.list`, from the
+[MonsterHunterRiseModding](https://github.com/mhvuze/MonsterHunterRiseModding) wiki) into the data folder; without
+internet, put that file there yourself. Prefabs and other RSZ files (`.pfb`, `.user`, `.scn`, `.rcol`) get the Switch
+game's class CRCs where the PC ones differ (from the file they replace, or the game's files of that kind nearby, by
+the file list): a weapon prefab with stale ones leaves the game stuck when equipping the
+weapon, or black after *Continue*. PC mods added before this need adding again to get that.
+
 ### Lua scripts
 
 Builds with the Lua runtime (the releases; `LUA_LAB=1` in [Building](#building)) also run REFramework-style Lua mods:
@@ -401,6 +444,11 @@ own windows, and so do **L3 + R3** on a controller (REFramework's own shortcut; 
 hotkey sets another, up to three buttons) and the **MOD** touch control, which shows up with scripts installed (Edit
 layout moves it, changes its look or hides it like any other control); Debug → **Lua / TDB** shows what the scripts did at start-up. This is
 [yun-wulian](https://github.com/yun-wulian)'s work (see Credits).
+
+The `reframework` folders (`autorun`, `data`, `images`, `fonts`, `quests`) are made when the game starts, so a mod
+never finds one missing. A script that opens files the PC way, by a path from the game's folder
+(`io.open("reframework/data/x.json")`, as many do instead of `json`/`fs`), gets the same file here: a write makes any
+folder it needs, and a read also looks in the mods' own `reframework` folders.
 
 The imgui table has REFramework's whole list of widgets except its draw lists, font loading and ImGuizmo (tables,
 menus, child windows, list boxes, color edits, drag_float2-4, scrolling, style colors…). A call a script makes that
@@ -414,6 +462,25 @@ MIT) work too: its `d2d` Lua API (`register`, text and `Font`/`measure`, rectang
 lines, circles and ovals, pies and rings, `Image` from a mod's `reframework/images`, `surface_size`) is written again
 here on the MOD UI's overlay, so the plugin's Windows DLL isn't needed (an import skips it). Text uses the MOD UI's
 font at the size asked; a font file a mod brings isn't loaded.
+
+Custom quests made for Fexty's **Quest Loader** ([RiseQuestLoader](https://github.com/Fexty12573/RiseQuestLoader))
+load without the plugin: the port reads the same files, `reframework/quests/*.json` (and `reframework/data/quests`,
+where some monster mods put theirs), adds each quest to the game when the scripts start, and puts it on the quest
+counter's list for its rank and stars. A quest with the ID of one of the game's replaces it (as Quest Loader's
+replacement quests do), and the custom spawns in `quests/spawn/stage` work too. Quest mods go in **Mods & cheats →
+Custom quests → Quest Loader**: add quest files (one or several), an archive or a folder, and each import becomes a
+pack in `<data>/quests/<pack>`. Every `.json` is sorted by what it holds: a quest (a `QuestID` with its `QuestData` or
+`QuestText`) goes to the pack, a spawn (`Map` and `Setters`) to its `spawn/stage`, wherever it was in the archive, and
+any other `.json` is left out. A pack turns on or off whole, or quest by quest, as the checkboxes of Quest Loader's
+window do, and can be removed; changes there apply the next time the game starts. The MOD UI has the plugin's window
+too, as a **Quest Loader** section: Reload Quests, each quest on or off at once (saved for the menu and the next
+start), and the Quest Exporter, which saves one of the game's quests, or all of them, as quest files in
+`<data>/exported_quests` (the text in the game's current language). It can be turned off in the menu (`no_quest_loader_ui`);
+then nothing of it runs unless there are quests. Quests a monster mod ships in its own
+`quests` folder load with that mod (**Add a mod**). A quest's text follows the language the game is
+set to in its options, else the file's fallback language. A quest
+for a monster that only a PC `.pak` adds won't run. The log and Lua / TDB say how many quests were added (`Quest
+Loader:`).
 
 ### Cheats
 

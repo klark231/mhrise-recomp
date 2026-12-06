@@ -49,6 +49,13 @@ after dynamic shadows, subgroups, GPU occlusion culling and the read-back buffer
 GEQUAL instead of EQUAL. Cut-out meshes rely on EQUAL to skip the pixels their pre-pass discarded. Replaced by
 `fast_depth`, which only changes meshes drawn in the pre-pass without a pixel shader.
 
+**Some textures and objects black, and only deleting the data folder's files fixed it** (every GPU, worst on a slow first start).
+The pipeline guard marks each pipeline while the driver builds it, and a mark still there at the next start was taken for
+the driver dying, so that pipeline (and every one with its vertex shader and formats) went to `pipeline_skip.txt` and its
+draws were left out for good. A run swiped away from recent apps or killed by the low memory killer in the middle of a
+long first-start warm-up left marks too. Now only a run Android says ended in a native crash (or gives no reason) counts;
+the skip list's version went up, so lists with such false entries are dropped once.
+
 **Things drawn black, and the hunter black on character select** (Qualcomm's driver 512.863, Adreno 730/725).
 That driver rejects pipelines: those that index texture arrays (bindless arrays are off by default there), and those
 containing Eden's unused variable-pointer helper (uncalled functions are now removed). See
@@ -65,6 +72,17 @@ operations are on with PanVK (`short_subgroups`).
 
 **Magenta clothes.** Texture streaming chooses mips from GPU-written data. With `use_return` on, everything the GPU
 writes comes back and the mips load. It's off by default because of its cost.
+
+**Monster and gathering icons off to the right on the detailed map** (Display → HUD shape → Original, any shape but
+16:9). `snow.gui.GuiQuestMapDetailWindow.updateMapPos` works out the map's corner, `MapLeftTopPos`, as if the 1920 wide
+canvas covered the whole wider window: `(x + 240) * 1920 / 2400` at 20:9, so every icon placed from it
+(`convertToDetailMapPos`) sat about 100 units right while the map picture stayed put. Found by dumping the window's
+fields at both HUD shapes: only that corner differed. The corner is put back after each `updateMapPos`
+(`loader/map_fix.cpp`); the minimap and the start menu's map were always right. Stretched doesn't need it.
+
+**HUD layout editor with no frames in dock mode.** At a wide shape the docked window is 1920 wide with fewer lines
+(1920x864 at 20:9), and the editor only took the game's interface at 720 or 1080 lines. It now takes any interface
+target at least 1280x720 and as wide as 16:9.
 
 ## Hangs and crashes
 
@@ -94,9 +112,21 @@ mixed each time. It's now one continuous queue (`audio_cola.h`).
 
 ## Performance
 
+- **The renderer is v1.0.85's again.** yun-wulian's fork brought a rewrite of the renderer (resource ownership and
+  lifetimes, a texture registry, pipeline workers with futures, a new presenter) that cost about 3 ms of CPU and 2 ms of
+  GPU a frame on a Mali-G615, and whose new translator fingerprint emptied the
+  pipeline warm-up list. This build keeps v1.0.85's renderer with only what was worth keeping from that work on top:
+  2D textures' block heights and the compute particles' sub-ranges (the blood splashes as big patches and the magnified
+  collision particles), the pipeline crash guard and skip list, the vertex formats a driver can't read read through ones
+  it can, tessellation in its domain, BC as ASTC on the GPU, barrier bits, and the Mali half-packing fixes. The Lua
+  runtime, the MOD UI, PC mod import and everything outside the renderer are as they were.
+- **Render distance** (`draw_distance_*`, Settings → Detail): small and medium objects stop being drawn sooner in the
+  distance, through the game's own small-object culling (its ratio divided by the share picked).
 - **First-use freezes on Turnip:** every compute shader went through spirv-opt, which took 4.3 s for 4 new shaders the
   first time an attack used them (plus 1.5 s of their pipelines). That was a fix for Qualcomm's own compiler; on Mesa
-  drivers only compute shaders with a switch (BRX) go through it now (`spirv_opt_compute` restores the old rule).
+  drivers only compute shaders with a switch (BRX) go through it now (`spirv_opt_compute` restores the old rule), and
+  on a background thread, with the plain translation until it's done (`sync_spirv_opt`: as before). Up to 6 s of freeze
+  the first time an effect appeared was enough for an online hunt to close the session.
 - **BC textures as ASTC on drivers without BC** (`bc_astc`, off by default until tested; BC1, and BC2/BC3 with one alpha per block, convert without the encoder): 2-8 times less texture memory traffic
   than RGBA8. The first load of each texture is slower (CPU encode); the cache in the data folder makes the next ones a
   file read.
@@ -122,6 +152,16 @@ mixed each time. It's now one continuous queue (`audio_cola.h`).
 
 - **Two copies on one phone couldn't join each other.** They shared a console user and a UDP port. Now each data
   folder is its own user (`user_id.txt`); a busy port makes the second copy bind its own and map it (`ldn_net`).
+- **Everyone dropped from local play when one phone left the app for a moment.** The port parks the game while the
+  app is paused (another app, the notification shade, a call), as a Switch suspends it. In a network that stopped its
+  answers to the others: a host away 41 s lost all three players, one paused 11 s lost the session. In a local play
+  network the game now runs on in the background, unseen and unheard (`ActivityState::keep_running`, set by `ldn`),
+  and tells the game it still has the focus. The log also says why a player left or the host was lost.
+- **A client dropped while loading into the host's quest** (Mali-G57). Right after a load every render pass is a
+  first-time one, and those build their new pipelines in NvnSubmit so nothing drawn only once goes missing: 47 at
+  ~390 ms each, a 22 s frame. The game sends nothing while its frame is stuck, and the host's game gave up on the
+  client. In a network those builds now stop at 200 ms a frame and the rest go to the background threads
+  (`kOneShotBudgetUs`).
 - **Touch layout sometimes not saved.** It now saves when editing finishes and again with `commit()` when the app
   pauses.
 - **Game files and data:** the game folder holds only `exefs`, `romfs` and the DLC. Saves, logs, the cache and

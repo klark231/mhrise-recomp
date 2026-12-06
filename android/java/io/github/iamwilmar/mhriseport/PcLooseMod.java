@@ -18,6 +18,10 @@ final class PcLooseMod {
             Pattern.compile(".*\\.(?:user\\.2|pfb\\.17|rcol\\.20|motlist\\.528|efx\\.2818730|mesh\\.2109148288|"
                     + "mdf2\\.23|chain\\.48|scn\\.20|clip\\.43|uvs\\.7|jcns\\.21|motfsm2\\.43|bnk\\.2\\.x64)$");
 
+    private static final Pattern RSZ = Pattern.compile(".*\\.(?:pfb\\.17|user\\.2|scn\\.20|rcol\\.20)$");
+    static int updated;  // files of the last convert() whose class CRCs were put to the Switch game's
+    static int unmatched;  // classes in them the Switch game's files nearby don't have
+
     static Map<String, File> select(Map<String, File> files) throws IOException {
         String root = null;
         Map<String, File> selected = new TreeMap<>();
@@ -37,9 +41,13 @@ final class PcLooseMod {
             String rel = m.group(2).toLowerCase(Locale.ROOT);
             if (rel.endsWith(".txt") || rel.endsWith(".md") || rel.endsWith("/.ds_store") || rel.equals(".ds_store"))
                 continue;
-            // Author-provided alternates keep their non-game names and cannot shadow the active file.
-            String active = rel.replaceFirst("(\\.(?:user\\.2|mdf2\\.23|chain\\.48))(?:-[^/]+|\\.bak)$", "$1")
+            // Author-provided alternates keep their non-game names and cannot shadow the active file: a suffix after the
+            // version (x.user.2-old, x.tex.28.bak), a name between the extension and the version (x.efx - blue.2818730),
+            // one before the extension (x - iron blue.efx.2818730), or a bak- prefix. The game's own file must be there too.
+            String active = rel.replaceFirst("(\\.[a-z0-9]+\\.[0-9]+(?:\\.x64)?)(?:-[^/]+|\\.bak)$", "$1")
                                     .replaceFirst("(\\.(?:mdf2|chain)) ?- ?[^/]+(\\.(?:23|48))$", "$1$2")
+                                    .replaceFirst("(\\.[a-z0-9]+) +- ?[^/.]+(\\.[0-9]+)$", "$1$2")
+                                    .replaceFirst(" +- +[^/.]+(\\.[a-z0-9]+\\.[0-9]+)$", "$1")
                                     .replaceFirst("(^|/)bak-([^/]+)$", "$1$2");
             if (!active.equals(rel)) {
                 alternates.put(rel, active);
@@ -62,7 +70,7 @@ final class PcLooseMod {
         return selected;
     }
 
-    static int convert(Map<String, File> input, File romfs, File work, File output) throws IOException {
+    static int convert(Map<String, File> input, File romfs, File data, File work, File output) throws IOException {
         Set<Long> wanted = new HashSet<>();
         for (String rel : input.keySet())
             if (rel.endsWith(".tex.28")) {
@@ -73,9 +81,71 @@ final class PcLooseMod {
         for (String rel : input.keySet())
             if (rel.endsWith(".bnk.2.x64"))
                 wanted.add(RisePak.hash(NSW + switchBank(rel)));
+        for (String rel : input.keySet())
+            if (RSZ.matcher(rel).matches())
+                wanted.add(RisePak.hash(NSW + rel));
         Map<Long, RisePak.Entry> originals = RisePak.find(romfs, wanted);
         Map<String, File> result = new TreeMap<>();
         File compressed = new File(work, "base-entry");
+        // The CRCs the Switch game has for the classes in the files this mod replaces
+        Map<Integer, Integer> crcs = new HashMap<>();
+        for (String rel : input.keySet()) {
+            RisePak.Entry original = RSZ.matcher(rel).matches() ? originals.get(RisePak.hash(NSW + rel)) : null;
+            if (original == null)
+                continue;
+            original.extract(compressed);
+            RiseRsz.collect(Files.readAllBytes(compressed.toPath()), crcs);
+        }
+        // Classes the replaced files don't have (a long sword prefab made from a dual blades one): from the Switch
+        // game's other files of that kind nearby (player/prefab/weapon/ for a weapon prefab), named by the PC list
+        Set<Integer> missing = new HashSet<>();
+        Set<String> near = new HashSet<>();
+        for (String rel : input.keySet())
+            if (RSZ.matcher(rel).matches()) {
+                Set<Integer> types = new HashSet<>();
+                RiseRsz.types(Files.readAllBytes(input.get(rel).toPath()), types);
+                types.removeAll(crcs.keySet());
+                if (types.isEmpty())
+                    continue;
+                missing.addAll(types);
+                String[] parts = rel.split("/");
+                StringBuilder scope = new StringBuilder();
+                for (int i = 0; i < Math.max(1, parts.length - 2); i++) scope.append(parts[i]).append('/');
+                String name = parts[parts.length - 1];
+                near.add(scope + "|" + name.substring(name.indexOf('.')));
+            }
+        if (!missing.isEmpty()) {
+            Map<Long, String> candidates = new HashMap<>();
+            try {
+                for (String path : PcPak.paths(data)) {
+                    String rel = path.substring(12).toLowerCase(Locale.ROOT);
+                    for (String n : near) {
+                        int bar = n.indexOf('|');
+                        if (rel.startsWith(n.substring(0, bar)) && rel.endsWith(n.substring(bar + 1)))
+                            candidates.put(RisePak.hash(NSW + rel), rel);
+                    }
+                }
+            } catch (IOException e) {
+                candidates.clear();  // (no list, no internet: those classes keep the PC CRCs)
+            }
+            Map<Long, RisePak.Entry> nearby = candidates.isEmpty() ? Collections.emptyMap()
+                    : RisePak.find(romfs, candidates.keySet());
+            for (RisePak.Entry entry : nearby.values()) {
+                if (missing.isEmpty())
+                    break;
+                entry.extract(compressed);
+                byte[] bytes = Files.readAllBytes(compressed.toPath());
+                Set<Integer> types = new HashSet<>();
+                RiseRsz.types(bytes, types);
+                types.retainAll(missing);
+                if (types.isEmpty())
+                    continue;
+                RiseRsz.collect(bytes, crcs);
+                missing.removeAll(types);
+            }
+        }
+        unmatched = missing.size();
+        updated = 0;
         for (Map.Entry<String, File> e : input.entrySet()) {
             String rel = e.getKey();
             File file = e.getValue();
@@ -93,6 +163,15 @@ final class PcLooseMod {
                 }
                 result.put(NSW + rel, converted);
                 continue;
+            }
+            if (RSZ.matcher(rel).matches() && !crcs.isEmpty()) {
+                byte[] bytes = Files.readAllBytes(file.toPath());
+                int n = RiseRsz.update(bytes, crcs);
+                if (n > 0) {
+                    file = File.createTempFile("rsz-", ".bin", work);
+                    Files.write(file.toPath(), bytes);
+                    updated++;
+                }
             }
             if (!rel.endsWith(".tex.28")) {
                 result.put(NSW + rel, file);

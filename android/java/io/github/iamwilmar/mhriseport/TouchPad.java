@@ -52,6 +52,21 @@ final class TouchPad extends View {
         invalidate();
     }
 
+    // A controller is connected (GameActivity watches the input devices): with Settings → Controller → "Hide touch controls
+    // when a controller is connected" on, the controls go (the gear stays, and the layout editor shows them all). A touch
+    // on the screen brings them back, until a controller is connected again.
+    private boolean padConnected, revealed;
+
+    void setPadConnected(boolean connected) {
+        if (padConnected == connected) return;
+        padConnected = connected;
+        revealed = false;
+        if (hiddenByPad()) releaseAll();  // (a finger left on a button that just went)
+        invalidate();
+    }
+
+    private boolean hiddenByPad() { return padConnected && cfg.hideOnPad && !editing && !revealed; }
+
     private final Controls cfg;
     private final Host host;
     private static final Ctl[] CONTROLS = Ctl.values();
@@ -59,16 +74,17 @@ final class TouchPad extends View {
     private final Appearance[] artwork = new Appearance[CONTROLS.length];
     private long dirtyGlyphs = -1L;
     private final Rect damage = new Rect();
-    // A moving stick redraws the controls at the game's own frame rate (30, or 60 with the 60 fps switch: setGameFps),
-    // not at every touch event or vsync. Redrawn at the screen's 90-144 Hz, the overlay kept the GPU (or, drawn by the
-    // CPU, a core) busy for frames the game never shows: playing with the touch controls was slower than with a pad.
-    private long animationFrameNs = 1_000_000_000L / 30;
+    // A moving stick redraws the controls at the rate picked in the menu (touch_fps: 15, 30 or 60; setRedrawFps), not at
+    // every touch event or vsync. Redrawn at the screen's 90-144 Hz, the overlay kept the GPU (or, drawn by the CPU, a
+    // core) busy for frames the game never shows: playing with the touch controls was slower than with a pad. Only the
+    // picture waits: the input goes to the game with each touch event.
+    private long animationFrameNs = 1_000_000_000L / 15;
     private final Choreographer.FrameCallback animationFrame = this::drawAnimatedControls;
     private boolean animationFramePending;
     private long nextAnimationFrame;
 
-    void setGameFps(int fps) {
-        animationFrameNs = 1_000_000_000L / Math.max(20, Math.min(60, fps));
+    void setRedrawFps(int fps) {
+        animationFrameNs = 1_000_000_000L / Math.max(15, Math.min(60, fps));
     }
 
     // Per-control visual state. Layout and style changes invalidate all display lists.
@@ -237,8 +253,8 @@ final class TouchPad extends View {
     }
 
     private boolean active(Ctl c) {
-        if (c == Ctl.MENU) return true;  // (siempre: es la forma de volver a encender los demás)
-        if (!cfg.touchOn) return false;
+        if (c == Ctl.MENU) return cfg.touchOn || editing;  // (the gear goes with the touch controls: Back opens the settings then)
+        if (!cfg.touchOn || hiddenByPad()) return false;
         if (c == Ctl.MOD && !modsAvailable) return false;
         if (c.combo() && cfg.combo[c.comboIndex()] == 0) return false;
         return cfg.shown[c.ordinal()] || editing;
@@ -294,6 +310,10 @@ final class TouchPad extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN && hiddenByPad() && cfg.touchOn) {  // playing by touch after all
+            revealed = true;
+            invalidate();
+        }
         int index = e.getActionIndex();
         long timeNs = e.getEventTime() * 1_000_000L;
         switch (action) {
@@ -729,7 +749,7 @@ final class TouchPad extends View {
                 case BAR_ADD: {
                     int k = cfg.freeCombo();
                     if (k < 0) {
-                        hint = "All " + Controls.COMBOS + " added buttons are in use: clear one in Settings → Combos.";
+                        hint = "All " + Controls.COMBOS + " added buttons are in use: delete one first (tap it, then Delete).";
                         break;
                     }
                     Ctl c = Ctl.values()[Ctl.COMBO1.ordinal() + k];
