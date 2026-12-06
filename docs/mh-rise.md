@@ -116,10 +116,22 @@ holds the address of a global, and the global points at the object; getter `main
   doesn't get faster at a lower resolution).
 - The game asks for the display resolution (`GetDefaultDisplayResolution`) but sizes its scene from its own fixed
   960x540 × rate. Reporting a wider screen changes nothing.
+- **The game's window size** is written as literal numbers. At `main+0x6b03980` the game calls `GetOperationMode` and
+  loads 1280x720 (handheld, `movz` at `main+0x6b03988`/`0x6b0398c`) or 1920x1080 (docked, `main+0x6b03b50`/`0x6b03b54`)
+  into its window object (`main+0x6c3c7e0` stores them at `+0x30`/`+0x34`; `main+0x6c3c890` takes a resize message,
+  type 8). A second set at `main+0x6bbdc8c`..`0x6bbdf00` rebuilds the window when the operation mode changes. SceneView
+  takes its size from that window, so everything downstream follows: the scene region, the camera's `width / height`
+  and the interface canvas. `loader/game_window.cpp` puts the chosen shape in those eight `movz` (found by yun-wulian):
+  the height stays and the width grows, up to 1920, because the presentation texture is 1920x1080 in both modes. On a
+  20:9 phone that is a 1595x720 window. The camera's field of view is widened to keep the game's height
+  (`loader/game_frame.cpp`).
+- All of that is behind Display → Render at the chosen shape (on by default; `no_native_aspect`, read at start).
+  Off: the game isn't patched, its camera and HUD are left alone, and the aspect ratio only stretches or boxes the
+  16:9 frame as it's shown (`picture_rect` in the executor).
 - The camera's aspect ratio is `width / height` stored at `+0x44` of the main camera, at
   `main+0x74c1ff8` (`fdiv s0, s11, s9` then `str s0, [x8, #0x44]`), the same spot the PC "any aspect ratio" mods
   patch. Patching it gives a wider view squeezed into the 16:9 image, which then has to be stretched along with the
-  HUD. It was tried as "Wide view" and removed: the result wasn't good enough.
+  HUD. It was tried as "Wide view" and removed: the result wasn't good enough. The window size above replaced it.
 
 ## Other game behaviour the SDK layer handles
 

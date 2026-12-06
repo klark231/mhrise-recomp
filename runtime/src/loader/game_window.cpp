@@ -56,7 +56,16 @@ std::pair<int, int> fit(double shape, int w, int h) {
 
 }  // namespace
 
+bool enabled() {
+    static const bool on = !nnsdk::ini::on("no_native_aspect");
+    return on;
+}
+
 void configure(Module& main, int width, int height) {
+    if (!enabled()) {
+        printf("[display] rendering at the chosen shape is off: the game stays 16:9, the picture is stretched\n");
+        return;
+    }
     // Display → HUD shape → Stretched: the game stays 16:9 and its picture and HUD are stretched together
     if (nnsdk::ini::on("hud_stretch")) return;
     const double shape = chosen_shape(width, height);
