@@ -973,10 +973,10 @@ void prefetch(uint64_t code, const void* control) {
 //    no pauses, while there's 1 GB free (it pauses below that). Translations only, no pipelines: no GPU memory, and
 //    spirv.bin keeps only its index in RAM (spirv_cache.h).
 //  - Off (<data>/no_shader_warmup, live): paused.
-// It stops when spirv.bin reaches kWarmCacheCap. <data>/no_shader_record stops the recording.
+// It goes on until every shader of the list is in spirv.bin, which has no size limit (spirv_cache.h); it only stops if
+// spirv.bin can't take more (the storage short of room). <data>/no_shader_record stops the recording.
 constexpr uint32_t kPackControl = 0x880;
 constexpr uint32_t kWarmMin = 8 * 1024;
-constexpr uint64_t kWarmCacheCap = 1536ull << 20;  // spirv.bin: the warm-up leaves the rest to what the game translates
 constexpr char kPackName[] = "/rise_shaders.pack";
 constexpr char kGamePackName[] = "/rise_shaders_game.pack";
 
@@ -1193,10 +1193,11 @@ void warmup_loop(std::string dir) {
             const long need = fast ? 1024 : (s.size > 128 * 1024 ? 2048 : 1536);
             while (NVN_FLAG("no_shader_warmup") || available_mb() < need)
                 std::this_thread::sleep_for(std::chrono::seconds(fast ? 2 : 5));
-            if (nvn::spirv_cache::global().stats().file_bytes > kWarmCacheCap) {
+            if (const auto stats = nvn::spirv_cache::global().stats(); stats.full) {
                 if (!stop.exchange(true))
-                    NVN_LOG("shader warm-up: spirv.bin is at %llu MB, stopped (%zu of %zu built)\n",
-                            static_cast<unsigned long long>(kWarmCacheCap >> 20), finished.load(), todo.size());
+                    NVN_LOG("shader warm-up: spirv.bin can't take more at %llu MB (storage short of room), stopped "
+                            "(%zu of %zu built)\n",
+                            static_cast<unsigned long long>(stats.file_bytes >> 20), finished.load(), todo.size());
                 break;
             }
             code.assign(s.size + 0x1000, 0);  // (and the 4 KB past the end a snapshot of the game's memory has)

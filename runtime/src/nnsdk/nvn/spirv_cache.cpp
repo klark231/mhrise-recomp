@@ -5,6 +5,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -22,7 +23,6 @@ constexpr char kMagic[8] = {'N', 'V', 'S', 'P', 'I', 'R', 'V', '1'};
 constexpr uint32_t kFormat = 1;
 constexpr uint32_t kRecordMagic = 0x52565053;  // "SPVR"
 constexpr size_t kHeaderSize = 32, kRecordHeader = 32;
-constexpr uint64_t kMaxFile = 1ull << 30;  // a limit on the SD card use: past it nothing more is written
 constexpr uint32_t kResourceWords = 18;      // campos de un Resource (con uno de reserva)
 
 uint64_t fnv(const uint8_t* p, size_t n) {
@@ -255,6 +255,21 @@ void Cache::load() {
 void Cache::write_loop() {
     std::vector<uint8_t> record;
     bool full_logged = false;
+    // The storage's free space, looked at again every 16 MB of records (statvfs: a few µs)
+    uint64_t since_check = 0;
+    bool short_of_room = false, checked = false;
+    auto room = [&](uint64_t size) {
+        since_check += size;
+        if (!checked || since_check >= (16ull << 20)) {
+            struct statvfs fs {};
+            const bool was = short_of_room;
+            short_of_room = statvfs(path_.c_str(), &fs) == 0 &&
+                            static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize < kMinFreeBytes;
+            if (was && !short_of_room) full_logged = false;  // (room again: said again if it runs short again)
+            checked = true, since_check = 0;
+        }
+        return !short_of_room;
+    };
     std::unique_lock lock(mutex_);
     for (;; cv_.notify_all()) {  // wait_idle mira la cola
         cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
@@ -264,10 +279,13 @@ void Cache::write_loop() {
         const auto it = pending_.find(key);
         if (fd_ < 0 || it == pending_.end() || index_.count(key)) continue;
         const uint64_t size = kRecordHeader + it->second.size();
-        if (file_bytes_ + size > kMaxFile) {
-            if (!full_logged) NVN_LOG("caché de SPIR-V: %s llegó a %llu MB, no se añade más\n", path_.c_str(),
-                                      static_cast<unsigned long long>(kMaxFile >> 20));
+        if (file_bytes_ + size > kMaxFileBytes || !room(size)) {
+            if (!full_logged)
+                NVN_LOG("caché de SPIR-V: %s at %llu MB, %s: what's new stays in memory only\n", path_.c_str(),
+                        static_cast<unsigned long long>(file_bytes_ >> 20),
+                        short_of_room ? "the storage has less than 2 GB free" : "its backstop size");
             full_logged = true;
+            stats_.full = true;
             continue;
         }
         writing_ = true;
@@ -289,6 +307,7 @@ void Cache::write_loop() {
         if (ok) {
             file_bytes_ = offset + size;
             stats_.file_bytes = file_bytes_;
+            stats_.full = false;
             stats_.written++;
             index_[key] = {offset + kRecordHeader, length};
             pending_.erase(key);

@@ -62,6 +62,14 @@ private:
 void serialize(const nvnshader::Translated& t, std::vector<uint8_t>& out);
 bool deserialize(const uint8_t* data, size_t size, nvnshader::Translated& out);
 
+// spirv.bin has no size limit of its own: every shader translated is kept, so none is translated twice (a stutter). Its
+// RAM is only the index (some 50 bytes a shader), so what it takes is storage, and it stops growing while the storage
+// it's on has less than kMinFreeBytes free (looked at every 16 MB written; it carries on once there's room again).
+// kMaxFileBytes is only a backstop, far past what the game's shaders come to (every one of them, both packs warmed,
+// is around a couple of GB), against something writing new keys without end.
+constexpr uint64_t kMinFreeBytes = 2ull << 30;
+constexpr uint64_t kMaxFileBytes = 16ull << 30;
+
 class Cache {
 public:
     Cache() = default;
@@ -86,6 +94,7 @@ public:
         size_t inserted = 0;   // insert nuevos
         size_t written = 0;    // registros añadidos al fichero
         uint64_t file_bytes = 0;
+        bool full = false;     // the last record wasn't written: the storage is short (kMinFreeBytes) or the backstop
         bool rebuilt = false;  // el fichero no valía (otro traductor, otro formato o roto): se vació
         bool cut = false;      // tenía un final roto: se cortó
     };
