@@ -392,6 +392,17 @@ mixed vertex copies behind their Narwa and Buddy Plaza fix (here for this render
 The picture filters (`shaders/filters.comp`) are the port's own; their sharpening is AMD FidelityFX CAS's
 contrast-adaptive filter (MIT).
 
+Local Play with a Switch (Multiplayer → Switch LAN) is [zxw0208](https://github.com/zxw0208)'s work (pull request
+#138: `ldn_lan.cpp`, the Switch LAN paths in `ldn.cpp`, `socket.cpp` and `nifm.cpp`, and the LAN diagnostics). It
+speaks the LAN protocol of spacemeowx2's [ldn_mitm](https://github.com/spacemeowx2/ldn_mitm) (GPL-2.0), the sysmodule
+the Switch runs, and was informed by the LAN HLE in [nx2androidX](https://github.com/zFitness/nx2androidX)
+(GPL-3.0-or-later).
+
+PC prefabs in PC mods are handled the way [MHR Port Tool](https://github.com/klark231/mhr-port-tool) handles them
+(the Android rebuild of Silver KA's MHR Port Tool): dropped, with a model in a folder of its own moved to the standard
+folder its prefab names. The shader pack made on the phone and the shaders kept as the game uses them come from this
+author's GOD EATER 3 port.
+
 Custom quests use the file format of Fexty's [Quest Loader](https://github.com/Fexty12573/RiseQuestLoader) and load
 the way it loads them (written again here on the Lua runtime, not its code).
 

@@ -15,6 +15,9 @@ This project is licensed under GPL-3.0-or-later. It uses or includes the followi
 | [Boost](https://www.boost.org/) (headers) | Used by Eden's shader recompiler | BSL-1.0 |
 | Android NDK `native_app_glue` | NativeActivity glue | Apache-2.0 |
 | [yun-wulian/mhrise-recomp](https://github.com/yun-wulian/mhrise-recomp) | The Lua runtime for mods, PC mod import, the Chinese menus and the NVN/Vulkan resource fixes (merged with its commit history) | GPL-3.0-or-later |
+| [ldn_mitm](https://github.com/spacemeowx2/ldn_mitm) | Switch LAN play (`runtime/src/nnsdk/ldn_lan.cpp`, `ldn.cpp`): speaks its LAN discovery and room protocol (UDP/TCP 11452) to talk to a Switch running it; no ldn_mitm code is included | GPL-2.0 |
+| [nx2androidX](https://github.com/zFitness/nx2androidX) | The Switch LAN implementation (by [zxw0208](https://github.com/zxw0208), pull request #138) was informed by its LAN HLE | GPL-3.0-or-later |
+| [MHR Port Tool](https://github.com/klark231/mhr-port-tool) (after Silver KA's original) | `PcPrefabs.java`: PC prefabs dropped and custom model folders moved to the standard ones, as its `Porter` does | Same author as this fork |
 | [Lua](https://www.lua.org/license.html) 5.4.9 | Script runtime for mods | MIT |
 | [Dear ImGui](https://github.com/ocornut/imgui) | MOD UI and HUD | MIT |
 | [FreeType](https://freetype.org/license.html) 2.13.3 | Font rendering for the MOD UI | FreeType Project License (FTL) |

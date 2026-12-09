@@ -671,7 +671,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     // ---- pictures for buttons, and layout files (the system's file picker answers in onActivityResult) ----------------
 
-    private static final int PICK_IMAGE = 41, EXPORT_LAYOUT = 42, IMPORT_LAYOUT = 43, IMPORT_MOD = 44, IMPORT_CHEATS = 45, IMPORT_DRIVER = 46, IMPORT_DLL = 47, IMPORT_SHADERS = 55;
+    private static final int PICK_IMAGE = 41, EXPORT_LAYOUT = 42, IMPORT_LAYOUT = 43, IMPORT_MOD = 44, IMPORT_CHEATS = 45, IMPORT_DRIVER = 46, IMPORT_DLL = 47, IMPORT_SHADERS = 55, EXPORT_SHADERS = 58;
     private static final int SAVE_ZIP = 48, SAVE_FOLDER = 49, CONVERT_ZIP = 50, CONVERT_FOLDER = 51, SAVE_OUT = 52, LEARN_ZIP = 53, LEARN_FOLDER = 54;
     private static final int QUEST_FILES = 56, QUEST_FOLDER = 57;
     private Controls.Ctl imageFor;      // the control a picked image goes to
@@ -719,9 +719,55 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         start(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_DLL);
     }
 
-    // Settings → Memory and shaders: a shader pack for the warm-up (ShaderPack)
+    // Settings → Memory and shaders (ShaderPack): a .pack or a zip in, the pack and its caches out as a zip
     void importShaders() {
         start(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_SHADERS);
+    }
+
+    void exportShaders() {
+        start(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+                .putExtra(Intent.EXTRA_TITLE, "rise-shaders.zip"), EXPORT_SHADERS);
+    }
+
+    private void shadersExported(Uri uri) {
+        File data = SettingsMenu.gameFolder(this);
+        if (uri == null || data == null) {
+            new SettingsMenu(this, controls).show();
+            return;
+        }
+        Toast.makeText(this, "Exporting shaders…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String done;
+            try {
+                done = "Shaders: " + ShaderPack.export(getContentResolver(), uri, data);
+            } catch (java.io.IOException | RuntimeException e) {
+                done = "Couldn't export them: " + e.getMessage();
+            }
+            final String msg = done;
+            runOnUiThread(() -> {
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                if (!isFinishing()) new SettingsMenu(this, controls).show();
+            });
+        }, "ShaderPack").start();
+    }
+
+    // Settings → Memory and shaders → Make the shader pack from the game files: with a progress bar over the game,
+    // nothing else pressable until it's done or cancelled (ShaderPackDialog); then back to the settings. (The first time,
+    // the start screen makes it before the game starts: SetupActivity.)
+    private boolean buildingShaders;
+
+    void buildShaderPack() {
+        File data = SettingsMenu.gameFolder(this);
+        if (data == null || buildingShaders) return;
+        buildingShaders = true;
+        ShaderPackDialog.show(this, data, SettingsMenu.usesChinese(this), false, said -> {
+            buildingShaders = false;
+            if (isFinishing()) return;
+            Toast.makeText(this, said == null ? "Shader pack: cancelled"
+                    : said.startsWith("Couldn't") ? said : "Shader pack: " + said + ". Prepared from the next start.",
+                    Toast.LENGTH_LONG).show();
+            new SettingsMenu(this, controls).show();
+        });
     }
 
     // Settings → Mods & cheats → Custom quests: quest files or archives (one or several), or a folder (QuestPacks)
@@ -787,7 +833,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
                     done = "Mod added: " + ModFiles.importArchive(getContentResolver(), uri, data, kind);
                 }
                 else if (request == IMPORT_CHEATS) done = "Cheats added: " + ModFiles.importCheats(getContentResolver(), uri, data);
-                else if (request == IMPORT_SHADERS) done = "Shader pack added: " + ShaderPack.install(getContentResolver(), uri, data);
+                else if (request == IMPORT_SHADERS) done = "Shader pack: " + ShaderPack.install(getContentResolver(), uri, data);
                 else if (request == IMPORT_DRIVER) done = "Driver added: " + Drivers.unpack(this, uri) + ". Choose it in the list to use it.";
                 else done = "Lossless.dll imported (" + Drivers.importDll(this, uri, data) + "). It's used from the next start.";
             } catch (PcPak.Unknown e) {
@@ -961,6 +1007,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         if (request == IMPORT_MOD || request == IMPORT_CHEATS || request == IMPORT_DRIVER || request == IMPORT_DLL
                 || request == IMPORT_SHADERS) {
             importInto(request, uri);
+        } else if (request == EXPORT_SHADERS) {
+            shadersExported(uri);
         } else if (request == QUEST_FILES || request == QUEST_FOLDER) {
             questsPicked(request, result == RESULT_OK ? data : null);
         } else if (request == SAVE_ZIP || request == SAVE_FOLDER || request == CONVERT_ZIP || request == CONVERT_FOLDER
