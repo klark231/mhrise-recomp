@@ -387,7 +387,9 @@ for blood splashes turning into big patches and some collision particles drawn h
 with it. From their later work (to 2026-11-30): Lua hooks on methods that share one entry with a plain return, the
 touch controls refresh rate setting, the app declared as a game to Android, the fix for draws skipped while their
 shader translates (taken here for the passes not drawn every frame, so the common case stays smooth), and the reuse of
-mixed vertex copies behind their Narwa and Buddy Plaza fix (here for this renderer's vertex gathering).
+mixed vertex copies behind their Narwa and Buddy Plaza fix (here for this renderer's vertex gathering). From 2026-12-01 to
+12-07: rounded numbers, 0 and 1 for booleans and `#` on arrays in Lua, Reload Lua mods in the settings, and the
+loading screen, dialogs, map art and intro overlays fitted to a wider game window.
 
 The picture filters (`shaders/filters.comp`) are the port's own; their sharpening is AMD FidelityFX CAS's
 contrast-adaptive filter (MIT).
