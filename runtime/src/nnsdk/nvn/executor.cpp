@@ -1255,6 +1255,7 @@ private:
     VkPipelineLayout unswizzle_layout_ = VK_NULL_HANDLE;
     VkPipeline unswizzle_pipeline_ = VK_NULL_HANDLE;
     bool unswizzle_setup_done_ = false;
+    std::unordered_set<uintptr_t> zeroed_storage_;  // ensure_image: memory a colour target was first made at
     uint64_t prof_gpu_unswizzled_ = 0;
     uint64_t prof_count_checked_ = 0;  // multi-draws drawn with the draw count check (count_check.h)
     uint64_t prof_astc_encoded_ = 0, prof_astc_cached_ = 0, prof_astc_empty_ = 0, prof_astc_direct_ = 0;  // levels stored as ASTC: encoded here / from the disk cache
@@ -4344,6 +4345,27 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     if (cmd == cmd_) note_gpu_work();
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
                          nullptr, 1, &b);
+    // A new colour target or storage image starts at zero, as the game's pool memory does on the Switch (from the
+    // GOD EATER 3 port). Left UNDEFINED, it holds whatever the driver's memory held: zeros on a fresh Adreno allocation,
+    // but old data on Mali and in memory reused after a scene change (GOD EATER 3 on a Mali-G720 after a mission: the
+    // history and effect buffers it reads before writing every texel started with old floats, NaNs among them, and its
+    // bloom turned them into red and green glare that stayed). Compressed and depth images aren't render targets here.
+    // Only the first image ever made at that memory: a game also makes texture objects again over memory it has drawn
+    // into, and those keep what the previous image there held more often than not (zeroed, parts of the scene went
+    // black for a frame). <data>/no_zero_new_targets: as before.
+    static const bool zero_new = !NVN_FLAG("no_zero_new_targets");
+    const bool first_here = zero_new && t.storage && zeroed_storage_.insert(reinterpret_cast<uintptr_t>(t.storage)).second;
+    if (first_here && !depth && !bcn_kind && ii.samples == VK_SAMPLE_COUNT_1_BIT &&
+        (ii.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT))) {
+        VkClearColorValue zero{};
+        VkImageSubresourceRange range{t.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        vkCmdClearColorImage(cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        m.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, nullptr,
+                             0, nullptr);
+    }
     return true;
 }
 

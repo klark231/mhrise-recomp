@@ -323,6 +323,7 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     h.u32(o.subgroup_operations);
     h.u32(o.broken_subgroup_shuffle);
     h.u32(o.broken_unreachable);
+    if (o.precise_trig || o.finite_colors) h.u32(0x7716u | (o.precise_trig ? 1u : 0u) << 16 | (o.finite_colors ? 1u : 0u) << 17);
     if (o.broken_pack_half) h.u32(0x48414C34);  // (only where it's on; 4: integer packing, F2F.F16.F32 and the point size)
     if (o.demote_reorder) h.u32(0x44454D4F);  // (only where it's on: other GPUs keep their keys)
     if (o.warp_barriers) h.u32(0x57415250);  // (only where it's on: other GPUs keep their keys)
@@ -479,6 +480,19 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         // <datos>/no_return_mali: el OpUnreachable de siempre en ellas.
         options.broken_unreachable = (c->props.vendorID == 0x5143 && !NVN_FLAG("no_return_qualcomm")) ||
                                      (c->props.vendorID == 0x13B5 && !NVN_FLAG("no_return_mali"));
+        // Mali (ARM's driver; not PanVK): sin/cos of big angles taken to [-pi, pi] first, and pixel colours kept finite
+        // (nvnshader::Options::precise_trig / finite_colors, from the GOD EATER 3 port: its floors and lights glowing
+        // after some minutes or a few missions on MediaTek). <data>/no_mali_trig, <data>/no_mali_finite at translation:
+        // as before; <data>/precise_trig, <data>/finite_colors on any GPU. In the cache key: a new set of translations.
+        const bool arm = c->props.vendorID == 0x13B5 && !panvk;
+        options.precise_trig = (arm || NVN_FLAG("precise_trig")) && !NVN_FLAG("no_mali_trig");
+        options.finite_colors = (arm || NVN_FLAG("finite_colors")) && !NVN_FLAG("no_mali_finite");
+        static bool trig_logged = false;
+        if (!trig_logged && (options.precise_trig || options.finite_colors)) {
+            trig_logged = true;
+            NVN_LOG("Mali: sin/cos with their angles brought into range%s, pixel colours kept finite%s\n",
+                    options.precise_trig ? "" : " (off)", options.finite_colors ? "" : " (off)");
+        }
         // ARM's older drivers (no draw-indirect-count, as for short subgroups): packHalf2x16 in vertex stages from integer
         // operations, and plain f32-to-f16 conversions through them. A Mali-G68's and a G57's (Vulkan 1.1.177) aborted
         // the game compiling either; the G615's newer driver compiles it fine
