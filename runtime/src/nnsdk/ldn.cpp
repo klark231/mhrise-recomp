@@ -1,4 +1,5 @@
-// nn::ldn (Local Play) over IP. The phone has no radio that speaks the Switch's protocol, so a network the game creates
+// nn::ldn (Local Play) over IP. With ldn_mitm enabled, the game uses Switch-compatible discovery and joins over the LAN.
+// In Recomp multiplayer, a network the game creates
 // is a TCP service instead, reached two ways:
 //  - through hub servers (the protocol of MHGU for Android's server/): a created network is listed
 //    there for players with the same matchmaking key, the game's Scan shows the listed ones, and Connect joins one
@@ -56,6 +57,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -65,10 +67,12 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 #include "nnsdk/activity.h"
+#include "nnsdk/ldn_lan.h"
 #include "nnsdk/ldn_net.h"
 #include "nnsdk/os.h"
 #include "nnsdk/types.h"
@@ -108,6 +112,8 @@ enum AcceptPolicy {};
 enum ConnectOption {};
 
 namespace {
+
+namespace lan = nnsdk::ldn_lan;
 
 // ---- the SDK's structures, as bytes ----------------------------------------------------------------------------------
 
@@ -442,7 +448,8 @@ std::mutex g_mu;  // everything below
 Info g_info{};    // the network this console is in (host: the one it made)
 std::array<uint8_t, kCfgSize> g_config{};
 std::array<uint8_t, 0x20> g_security{};  // SecurityParameter: data[16], session id[16]
-uint32_t g_address = 0;                  // this console's address in it (host byte order)
+std::atomic<uint32_t> g_address{0};      // this console's address in it (host byte order)
+std::atomic<uint32_t> g_lan_mask{0};
 uint8_t g_mac[6] = {};
 std::vector<std::shared_ptr<Link>> g_links;  // host: its stations; station: the one link to the host
 std::atomic<uint64_t> g_generation{0};       // a new network (or none): threads of an older one stop
@@ -457,6 +464,8 @@ struct Found {
     uint16_t protocol = kLinkProtocol, version = kLinkVersion;  // (an older build's hub: kLinkProtocolV1, kLinkVersionV1)
 };
 std::vector<Found> g_found;
+void leave(bool tell, const char* reason = "replace session");
+int64_t now_ms();
 
 void signal_change() {
     if (os::SystemEventType* e = g_state_event.load()) nnsdk::signal_system_event(e);
@@ -473,6 +482,294 @@ bool initialized() { return g_state.load() != State_None; }
 uint32_t node_address(const Info& info, int node) { return get32(info.data() + kNiNodes + node * kNodeSize + kNodeAddr); }
 
 uint32_t subnet_of(const uint8_t* session) { return 0xA9FE0000u | uint32_t{1u + session[0] % 254u} << 8; }
+
+// ldn_mitm uses the existing SDK NetworkInfo and NodeInfo on the wire. Gameplay uses
+// the real LAN addresses in those objects through nn::socket.
+struct LanStation {
+    int fd = -1;
+    uint32_t address = 0;
+    std::chrono::steady_clock::time_point expires;
+    lan::StreamReader reader;
+};
+
+std::thread g_lan_thread;
+std::mutex g_lan_lifecycle;  // Serializes starting and joining the session worker.
+int g_lan_tcp = -1, g_lan_udp = -1;
+std::array<LanStation, kMaxNodes - 1> g_lan_stations;  // slot i belongs to node i + 1
+bool g_lan_sync_pending = false;  // guarded by g_mu
+
+std::unique_lock<std::mutex> lock_lan_lifecycle() {
+    std::unique_lock lock(g_lan_lifecycle, std::defer_lock);
+    if (lan::enabled()) lock.lock();
+    return lock;
+}
+
+sockaddr_in lan_endpoint(uint32_t address, uint16_t port = lan::kPort) {
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(port);
+    endpoint.sin_addr.s_addr = htonl(address);
+    return endpoint;
+}
+
+int lan_bind(int type, uint32_t address, uint16_t port) {
+    const int fd = ::socket(AF_INET, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    const int on = 1;
+    if (type == SOCK_DGRAM) setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+    else setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    const sockaddr_in endpoint = lan_endpoint(address, port);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&endpoint), sizeof endpoint) == 0) return fd;
+    const int error = errno;
+    ::close(fd);
+    errno = error;
+    return -1;
+}
+
+std::array<uint8_t, 6> lan_mac(uint32_t address) {
+    std::array<uint8_t, 6> mac{2, 0};
+    put32(mac.data() + 2, address);
+    return mac;
+}
+
+void write_node(uint8_t* node, uint32_t address, const uint8_t* mac, const UserConfig& user, uint16_t lcv) {
+    put32(node + kNodeAddr, address);
+    memcpy(node + kNodeMac, mac, 6);
+    node[kNodeConnected] = 1;
+    memcpy(node + kNodeName, &user, kNameSize - 1);
+    put16(node + kNodeLcv, lcv);
+}
+
+bool lan_info_valid(const Info& info, const lan::Address& local, uint32_t host) {
+    return local.peer(host) && node_address(info, 0) == host && info[kNiNodes + kNodeConnected] == 1 &&
+           info[kNiSsidLen] <= 32 && info[kNiNodeCount] > 0 &&
+           info[kNiNodeCount] <= info[kNiNodeMax] && info[kNiNodeMax] <= kMaxNodes &&
+           get16(info.data() + kNiAdvSize) <= kAdvertiseDataSizeMax;
+}
+
+const char* lan_read_status(lan::StreamReader::Status status) {
+    using Status = lan::StreamReader::Status;
+    switch (status) {
+        case Status::Pending: return "incomplete frame";
+        case Status::Complete: return "unexpected frame";
+        case Status::EndOfStream: return "peer closed TCP";
+        case Status::InvalidFrame: return "invalid LAN frame";
+        case Status::SocketError: return "TCP receive error";
+    }
+    return "unknown";
+}
+
+void lan_close_station(size_t slot) {
+    auto& station = g_lan_stations[slot];
+    if (station.fd >= 0) ::close(station.fd);
+    station = {};
+    uint8_t* node = g_info.data() + kNiNodes + (slot + 1) * kNodeSize;
+    memset(node, 0, kNodeSize);
+    node[kNodeId] = static_cast<uint8_t>(slot + 1);
+}
+
+// g_mu held. The TCP sockets are nonblocking. If a station stops reading or a
+// partial write fails, close its stream and send the revised roster.
+void lan_sync() {
+    bool retry;
+    do {
+        g_info[kNiNodeCount] = 1;
+        for (size_t slot = 0; slot < g_lan_stations.size(); ++slot)
+            g_info[kNiNodeCount] += g_info[kNiNodes + (slot + 1) * kNodeSize + kNodeConnected];
+        const auto frame = lan::encode(lan::Type::SyncNetwork, g_info.data(), g_info.size());
+        retry = false;
+        for (size_t slot = 0; slot < g_lan_stations.size(); ++slot) {
+            const auto& station = g_lan_stations[slot];
+            if (station.fd < 0 || !g_info[kNiNodes + (slot + 1) * kNodeSize + kNodeConnected]) continue;
+            if (send_all(station.fd, frame.data(), frame.size())) continue;
+            lan::record("ldn", "host roster send failed node=%zu errno=%d", slot + 1, errno);
+            lan_close_station(slot);
+            retry = true;
+        }
+    } while (retry);
+    signal_change();
+}
+
+void lan_accept(int listener, const lan::Address& local) {
+    sockaddr_in peer{};
+    socklen_t length = sizeof peer;
+    const int fd = ::accept4(listener, reinterpret_cast<sockaddr*>(&peer), &length, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) return;
+    const uint32_t address = ntohl(peer.sin_addr.s_addr);
+    if (local.peer(address) && std::none_of(g_lan_stations.begin(), g_lan_stations.end(), [&](const LanStation& station) {
+            return station.fd >= 0 && station.address == address;
+        })) {
+        for (size_t slot = 0; slot + 1 < g_info[kNiNodeMax]; ++slot) {
+            auto& station = g_lan_stations[slot];
+            if (station.fd >= 0) continue;
+            station.fd = fd;
+            station.address = address;
+            station.expires = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            return;
+        }
+    }
+    ::close(fd);
+}
+
+void lan_answer_scan(int fd, const lan::Address& local) {
+    lan::Packet packet{};
+    sockaddr_in peer{};
+    socklen_t length = sizeof peer;
+    const ssize_t size = ::recvfrom(fd, packet.data(), packet.size(), MSG_TRUNC,
+                                    reinterpret_cast<sockaddr*>(&peer), &length);
+    lan::Type type;
+    std::vector<uint8_t> body;
+    if (size < 0 || !local.peer(ntohl(peer.sin_addr.s_addr)) ||
+        !lan::decode(packet, static_cast<size_t>(size), type, body) || type != lan::Type::Scan)
+        return;
+    const auto frame = lan::encode(lan::Type::ScanResponse, g_info.data(), g_info.size());
+    ::sendto(fd, frame.data(), frame.size(), MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&peer), length);
+}
+
+void lan_host(uint64_t generation, lan::Address local, int udp, int listener) {
+    int64_t next_report = now_ms() + 10000;
+    while (g_generation == generation) {
+        std::array<pollfd, 2 + kMaxNodes - 1> sockets{{{udp, POLLIN, 0}, {listener, POLLIN, 0}}};
+        for (size_t slot = 0; slot < g_lan_stations.size(); ++slot)
+            sockets[2 + slot] = {g_lan_stations[slot].fd, POLLIN, 0};
+        if (poll(sockets.data(), sockets.size(), 100) < 0) {
+            if (errno == EINTR) continue;
+            lan::record("ldn", "host poll failed errno=%d", errno);
+            break;
+        }
+        if (now_ms() >= next_report) {
+            lan::report_game_io();
+            next_report = now_ms() + 10000;
+        }
+
+        std::lock_guard lock(g_mu);
+        if (g_generation != generation) break;
+        bool changed = false;
+        for (size_t slot = 0; slot < g_lan_stations.size(); ++slot) {
+            auto& station = g_lan_stations[slot];
+            if (station.fd < 0) continue;
+            uint8_t* node = g_info.data() + kNiNodes + (slot + 1) * kNodeSize;
+            const bool connected = node[kNodeConnected] != 0;
+            const short events = sockets[2 + slot].revents;
+            if (!events && (connected || std::chrono::steady_clock::now() < station.expires)) continue;
+            lan::Type type;
+            std::vector<uint8_t> body;
+            const auto status = station.reader.read(station.fd, type, body);
+            if (status == lan::StreamReader::Status::Pending && !(events & (POLLERR | POLLHUP | POLLNVAL)) &&
+                (connected || std::chrono::steady_clock::now() < station.expires))
+                continue;
+            if (status == lan::StreamReader::Status::Complete && !connected &&
+                type == lan::Type::Connect && get32(body.data() + kNodeAddr) == station.address) {
+                memcpy(node, body.data(), kNodeSize);
+                node[kNodeId] = static_cast<uint8_t>(slot + 1);
+                node[kNodeConnected] = 1;
+                node[kNodeName + kNameSize - 1] = 0;
+                printf("[ldn_mitm] node %zu joined\n", slot + 1);
+                lan::record("ldn", "peer joined node=%zu generation=%llu", slot + 1,
+                            static_cast<unsigned long long>(generation));
+                changed = true;
+            } else {
+                if (connected) {
+                    const int error = status == lan::StreamReader::Status::SocketError ? errno : 0;
+                    lan::record("ldn", "peer left node=%zu reason=%s poll=0x%x errno=%d", slot + 1,
+                                lan_read_status(status), static_cast<unsigned>(events), error);
+                }
+                lan_close_station(slot);
+                if (connected) printf("[ldn_mitm] node %zu left\n", slot + 1);
+                changed |= connected;
+            }
+        }
+        if (changed || g_lan_sync_pending) {
+            g_lan_sync_pending = false;
+            lan_sync();
+        }
+        if (sockets[0].revents & POLLIN) lan_answer_scan(udp, local);
+        if (sockets[1].revents & POLLIN) lan_accept(listener, local);
+    }
+    std::lock_guard lock(g_mu);
+    if (g_generation == generation) {
+        g_address = 0;
+        g_disconnect_reason = DisconnectReason_SignalLost;
+        set_state(State_AccessPoint);
+    }
+}
+
+// The caller keeps the TCP connection open until leave() joins its worker.
+bool lan_read_sync(int fd, lan::StreamReader& reader, Info& info, const Info& target,
+                   const lan::Address& local, int timeout_ms) {
+    const int64_t deadline = now_ms() + timeout_ms;
+    for (int64_t remaining; (remaining = deadline - now_ms()) > 0;) {
+        pollfd socket{fd, POLLIN, 0};
+        const int ready = poll(&socket, 1, static_cast<int>(remaining));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) {
+            lan::record("ldn", "TCP roster %s errno=%d", ready == 0 ? "timeout" : "poll failed",
+                        ready == 0 ? 0 : errno);
+            return false;
+        }
+        lan::Type type;
+        std::vector<uint8_t> body;
+        const auto status = reader.read(fd, type, body);
+        if (status == lan::StreamReader::Status::Pending && !(socket.revents & (POLLERR | POLLHUP | POLLNVAL))) continue;
+        if (status != lan::StreamReader::Status::Complete || type != lan::Type::SyncNetwork) {
+            const int error = status == lan::StreamReader::Status::SocketError ? errno : 0;
+            lan::record("ldn", "TCP roster failed reason=%s poll=0x%x errno=%d", lan_read_status(status),
+                        static_cast<unsigned>(socket.revents), error);
+            return false;
+        }
+        memcpy(info.data(), body.data(), info.size());
+        if (!lan_info_valid(info, local, node_address(target, 0)) ||
+            get64(info.data() + kNiLocalId) != get64(target.data() + kNiLocalId) ||
+            get16(info.data() + kNiSceneId) != get16(target.data() + kNiSceneId) ||
+            memcmp(info.data() + kNiSessionId, target.data() + kNiSessionId, 16) != 0) {
+            lan::record("ldn", "TCP roster rejected: invalid network info or changed room identity");
+            return false;
+        }
+        for (int node = 1; node < info[kNiNodeMax]; ++node)
+            if (info[kNiNodes + node * kNodeSize + kNodeConnected] && node_address(info, node) == local.ip)
+                return true;
+        lan::record("ldn", "TCP roster rejected: local player missing");
+        return false;
+    }
+    lan::record("ldn", "TCP roster deadline reached");
+    return false;
+}
+
+void lan_station(uint64_t generation, int fd, Info target, lan::Address local) {
+    lan::StreamReader reader;
+    int64_t next_report = now_ms() + 10000;
+    while (g_generation == generation) {
+        pollfd socket{fd, POLLIN, 0};
+        const int ready = poll(&socket, 1, 100);
+        const int poll_error = ready < 0 ? errno : 0;
+        if (now_ms() >= next_report) {
+            lan::report_game_io();
+            next_report = now_ms() + 10000;
+        }
+        if (ready == 0 || poll_error == EINTR) continue;
+        Info info;
+        if (ready < 0) {
+            lan::record("ldn", "station poll failed errno=%d", poll_error);
+            break;
+        }
+        if (!lan_read_sync(fd, reader, info, target, local, 1000)) break;
+        std::lock_guard lock(g_mu);
+        if (g_generation != generation) return;
+        g_info = info;
+        lan::record("ldn", "station roster updated nodes=%u", info[kNiNodeCount]);
+        signal_change();
+    }
+    std::lock_guard lock(g_mu);
+    if (g_generation != generation) return;
+    lan::report_game_io();
+    lan::record("ldn", "station disconnected generation=%llu reason=signal_lost",
+                static_cast<unsigned long long>(generation));
+    ::shutdown(fd, SHUT_RDWR);
+    g_address = 0;
+    g_disconnect_reason = DisconnectReason_SignalLost;
+    set_state(State_Station);
+    printf("[ldn_mitm] disconnected from the host\n");
+}
 
 // The helper that delivers other players' datagrams to the game's sockets (loopback)
 int g_helper = -1;
@@ -1192,13 +1489,147 @@ bool matches(const Info& info, const ScanFilter& filter_ref) {
     if ((flags & kFilterNetworkType) && (get32(f + kFilterNetType) & info[kNiNetType]) == 0) return false;
     if ((flags & kFilterMac) && memcmp(f + kFilterBssid, info.data() + kNiBssid, 6) != 0) return false;
     if ((flags & kFilterSsidFlag) &&
-        (f[kFilterSsidLen] != info[kNiSsidLen] || memcmp(f + kFilterSsid, info.data() + kNiSsid, f[kFilterSsidLen]) != 0))
+        (f[kFilterSsidLen] > 32 || f[kFilterSsidLen] != info[kNiSsidLen] ||
+         memcmp(f + kFilterSsid, info.data() + kNiSsid, f[kFilterSsidLen]) != 0))
         return false;
     return true;
 }
 
+Result lan_scan(NetworkInfo* out, int* count, int max, const ScanFilter& filter) {
+    *count = 0;
+    const auto local = lan::interface_address();
+    const uint64_t generation = g_generation;
+    {
+        std::lock_guard lock(g_mu);
+        g_found.clear();
+    }
+    const int fd = local.ip ? lan_bind(SOCK_DGRAM, local.ip, 0) : -1;
+    if (fd < 0) {
+        const int error = local.ip ? errno : 0;
+        printf("[ldn_mitm] scan needs an active LAN interface\n");
+        lan::record("ldn", "scan unavailable has_ipv4=%d errno=%d", local.ip != 0, error);
+        return kResultConnectionFailed;
+    }
+    const auto request = lan::encode(lan::Type::Scan);
+    const auto broadcast = lan_endpoint(local.broadcast());
+    if (::sendto(fd, request.data(), request.size(), MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&broadcast),
+                 sizeof broadcast) != static_cast<ssize_t>(request.size())) {
+        const int error = errno;
+        printf("[ldn_mitm] scan broadcast failed (%s)\n", strerror(error));
+        lan::record("ldn", "scan broadcast failed errno=%d", error);
+        ::close(fd);
+        return kResultConnectionFailed;
+    }
+
+    std::vector<Found> found;
+    const int64_t deadline = now_ms() + 1000;
+    for (int64_t remaining; static_cast<int>(found.size()) < max && (remaining = deadline - now_ms()) > 0;) {
+        pollfd socket{fd, POLLIN, 0};
+        const int ready = poll(&socket, 1, static_cast<int>(remaining));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || !(socket.revents & POLLIN)) break;
+        sockaddr_in peer{};
+        socklen_t length = sizeof peer;
+        lan::Packet packet{};
+        const ssize_t size = ::recvfrom(fd, packet.data(), packet.size(), MSG_TRUNC,
+                                        reinterpret_cast<sockaddr*>(&peer), &length);
+        lan::Type type;
+        std::vector<uint8_t> body;
+        if (size < 0 || !lan::decode(packet, static_cast<size_t>(size), type, body) || type != lan::Type::ScanResponse)
+            continue;
+        Found room{};
+        memcpy(room.info.data(), body.data(), room.info.size());
+        if (!lan_info_valid(room.info, local, ntohl(peer.sin_addr.s_addr)) || !matches(room.info, filter)) continue;
+        const auto same_session = [&](const Found& other) {
+            return memcmp(other.info.data() + kNiSessionId, room.info.data() + kNiSessionId, 16) == 0;
+        };
+        if (std::none_of(found.begin(), found.end(), same_session)) found.push_back(room);
+    }
+    ::close(fd);
+    std::lock_guard lock(g_mu);
+    if (g_generation != generation || !initialized()) return kResultBadState;
+    for (const auto& room : found) {
+        memcpy(reinterpret_cast<uint8_t*>(out) + *count * kInfoSize, room.info.data(), kInfoSize);
+        ++*count;
+    }
+    g_found = std::move(found);
+    printf("[ldn_mitm] scan found %d matching rooms\n", *count);
+    lan::record("ldn", "scan finished matching_rooms=%d", *count);
+    return ResultSuccess;
+}
+
+Result lan_join(const Info& target, const UserConfig& user, uint16_t lcv) {
+    const auto local = lan::interface_address();
+    const uint32_t host = node_address(target, 0);
+    const in_addr host_address{htonl(host)};
+    char host_ip[INET_ADDRSTRLEN]{};
+    inet_ntop(AF_INET, &host_address, host_ip, sizeof host_ip);
+    lan::record("ldn", "join attempt host=%s:%u", host_ip, lan::kPort);
+    if (!lan_info_valid(target, local, host)) {
+        lan::record("ldn", "join rejected has_ipv4=%d peer_on_subnet=%d", local.ip != 0, local.peer(host));
+        return kResultConnectionFailed;
+    }
+
+    // Bind to the interface whose address we advertise in NodeInfo.
+    const int fd = lan_bind(SOCK_STREAM, local.ip, 0);
+    if (fd < 0) {
+        lan::record("ldn", "join bind failed errno=%d", errno);
+        return kResultConnectionFailed;
+    }
+    const auto endpoint = lan_endpoint(host);
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&endpoint), sizeof endpoint) != 0) {
+        pollfd socket{fd, POLLOUT, 0};
+        int error = 0;
+        socklen_t length = sizeof error;
+        const int ready = errno == EINPROGRESS ? poll(&socket, 1, kConnectTimeoutMs) : -1;
+        if (ready <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error) {
+            lan::record("ldn", "join TCP failed poll=%d errno=%d", ready, error ? error : ready == 0 ? ETIMEDOUT : errno);
+            printf("[ldn_mitm] could not connect to the host\n");
+            ::close(fd);
+            return kResultConnectionFailed;
+        }
+    }
+    std::array<uint8_t, kNodeSize> node{};
+    write_node(node.data(), local.ip, lan_mac(local.ip).data(), user, lcv);
+    const auto frame = lan::encode(lan::Type::Connect, node.data(), node.size());
+    Info info;
+    lan::StreamReader reader;
+    const bool sent = send_all(fd, frame.data(), frame.size());
+    if (!sent) lan::record("ldn", "join TCP request write failed errno=%d", errno);
+    if (!sent || !lan_read_sync(fd, reader, info, target, local, kAnswerTimeoutMs)) {
+        printf("[ldn_mitm] host did not confirm the join\n");
+        ::close(fd);
+        return kResultConnectionFailed;
+    }
+
+    leave(false);
+    {
+        std::lock_guard lock(g_mu);
+        g_info = info;
+        g_address = local.ip;
+        g_lan_mask = local.mask;
+        g_disconnect_reason = DisconnectReason_None;
+        g_lan_tcp = fd;
+        lan::record("ldn", "joined host=%s nodes=%u generation=%llu", host_ip, info[kNiNodeCount],
+                    static_cast<unsigned long long>(g_generation.load()));
+        set_state(State_StationConnected);
+    }
+    try {
+        g_lan_thread = std::thread(lan_station, g_generation.load(), fd, target, local);
+    } catch (const std::system_error& error) {
+        printf("[ldn_mitm] could not start the station worker: %s\n", error.what());
+        lan::record("ldn", "station worker failed code=%d", error.code().value());
+        leave(false);
+        set_state(State_Station);
+        return kResultConnectionFailed;
+    }
+    printf("[ldn_mitm] joined the host (%u nodes)\n", info[kNiNodeCount]);
+    return ResultSuccess;
+}
+
 Result scan(NetworkInfo* out, int* count, int max, const ScanFilter& filter) {
     if (!initialized()) return kResultBadState;
+    if (lan::enabled()) return lan_scan(out, count, max, filter);
     const std::vector<Endpoint> servers = hub_servers();
     const std::vector<Endpoint> hosts = search_hosts();
     const std::array<uint8_t, 16> room = room_of_key();
@@ -1261,7 +1692,8 @@ Result scan(NetworkInfo* out, int* count, int max, const ScanFilter& filter) {
     return ResultSuccess;
 }
 
-Result connect(const uint8_t* session, const UserConfig& user, uint16_t lcv) {
+Result connect(const uint8_t* session, const UserConfig& user, uint16_t lcv, const NetworkConfig* private_config = nullptr) {
+    const auto lifecycle = lock_lan_lifecycle();
     if (g_state.load() != State_Station) return kResultBadState;
     Found target;
     bool known = false;
@@ -1270,10 +1702,25 @@ Result connect(const uint8_t* session, const UserConfig& user, uint16_t lcv) {
         for (const Found& h : g_found)
             if (memcmp(h.info.data() + kNiSessionId, session, 16) == 0) target = h, known = true;
     }
+    if (!known && lan::enabled() && private_config) {
+        // ConnectPrivate can be called with only the saved network configuration and session ID.
+        const auto* config = reinterpret_cast<const uint8_t*>(private_config);
+        alignas(8) std::array<uint8_t, kFilterFlags + 4> filter{};
+        put64(filter.data(), get64(config + kCfgLocalId));
+        put16(filter.data() + kNiSceneId, get16(config + kCfgSceneId));
+        memcpy(filter.data() + kFilterSessionId, session, 16);
+        put32(filter.data() + kFilterFlags, kFilterLocalId | kFilterSession | kFilterScene);
+        int count = 0;
+        const auto status = lan_scan(reinterpret_cast<NetworkInfo*>(target.info.data()), &count, 1,
+                                     *reinterpret_cast<const ScanFilter*>(filter.data()));
+        if (status.value != 0) return status;
+        known = count == 1;
+    }
     if (!known) {
         printf("[ldn] join: that hub isn't in the last search\n");
         return kResultConnectionFailed;
     }
+    if (lan::enabled()) return lan_join(target.info, user, lcv);
     int fd = -1;
     uint32_t relay_pair = 0;
     uint64_t relay_secret = 0;
@@ -1307,14 +1754,30 @@ Result connect(const uint8_t* session, const UserConfig& user, uint16_t lcv) {
 }
 
 // Leaves the network (host or station): threads of this one stop, links close
-void leave(bool tell) {
+void leave(bool tell, const char* reason) {
     std::vector<std::shared_ptr<Link>> links, conns;
+    bool lan_session;
     {
         std::lock_guard lock(g_mu);
+        lan_session = lan::enabled() && g_address != 0;
+        if (lan_session) {
+            lan::record("ldn", "game closed room reason=%s state=%d generation=%llu", reason, g_state.load(),
+                        static_cast<unsigned long long>(g_generation.load()));
+        }
         ++g_generation;
         links.swap(g_links);
         conns.swap(g_server_conns);
         g_address = 0;
+        g_lan_mask = 0;
+    }
+    if (g_lan_thread.joinable()) g_lan_thread.join();
+    if (lan_session) lan::report_game_io();
+    if (g_lan_tcp >= 0) ::close(g_lan_tcp), g_lan_tcp = -1;
+    if (g_lan_udp >= 0) ::close(g_lan_udp), g_lan_udp = -1;
+    if (lan::enabled()) {
+        std::lock_guard lock(g_mu);
+        for (size_t slot = 0; slot < g_lan_stations.size(); ++slot) lan_close_station(slot);
+        g_lan_sync_pending = false;
     }
     g_udp = -1;  // (its thread sees the new generation and closes it)
     for (auto& l : links) {
@@ -1327,10 +1790,32 @@ void leave(bool tell) {
 
 Result create(const NetworkConfig& config_ref, const SecurityConfig& security_ref, const uint8_t* parameter,
               const UserConfig& user) {
+    const auto lifecycle = lock_lan_lifecycle();
     if (g_state.load() != State_AccessPoint) return kResultBadState;
     const auto* cfg = reinterpret_cast<const uint8_t*>(&config_ref);
     const auto* sec = reinterpret_cast<const uint8_t*>(&security_ref);
     leave(false);
+    const bool switch_lan = lan::enabled();
+    const auto local = switch_lan ? lan::interface_address() : lan::Address{};
+    if (switch_lan) {
+        if (!local.ip) {
+            lan::record("ldn", "host unavailable: no LAN IPv4");
+            printf("[ldn_mitm] hosting needs an active LAN interface\n");
+            return kResultConnectionFailed;
+        }
+        g_lan_udp = lan_bind(SOCK_DGRAM, INADDR_ANY, lan::kPort);
+        if (g_lan_udp < 0) lan::record("ldn", "host UDP bind failed errno=%d", errno);
+        g_lan_tcp = lan_bind(SOCK_STREAM, local.ip, lan::kPort);
+        if (g_lan_tcp < 0) lan::record("ldn", "host TCP bind failed errno=%d", errno);
+        const int listening = g_lan_udp >= 0 && g_lan_tcp >= 0 ? ::listen(g_lan_tcp, kMaxNodes) : -1;
+        if (g_lan_udp >= 0 && g_lan_tcp >= 0 && listening != 0)
+            lan::record("ldn", "host TCP listen failed errno=%d", errno);
+        if (listening != 0) {
+            printf("[ldn_mitm] could not host on UDP/TCP port %u\n", lan::kPort);
+            leave(false);
+            return kResultConnectionFailed;
+        }
+    }
     uint64_t generation;
     {
         std::lock_guard lock(g_mu);
@@ -1352,24 +1837,44 @@ Result create(const NetworkConfig& config_ref, const SecurityConfig& security_re
         }
         memcpy(g_security.data(), i + kNiSecParam, 16);
         memcpy(g_security.data() + 16, i + kNiSessionId, 16);
-        memcpy(i + kNiBssid, g_mac, 6);
+        const auto local_mac = lan_mac(local.ip);
+        const auto* mac = switch_lan ? local_mac.data() : g_mac;
+        memcpy(i + kNiBssid, mac, 6);
         static const char hex[] = "0123456789abcdef";
         i[kNiSsidLen] = 32;
         for (int k = 0; k < 32; k++) i[kNiSsid + k] = static_cast<uint8_t>(hex[(i[kNiSessionId + k / 2] >> (k % 2 ? 0 : 4)) & 15]);
         put16(i + kNiChannel, get16(cfg + kCfgChannel) ? get16(cfg + kCfgChannel) : 6);
         i[kNiLinkLevel] = 3;
         i[kNiNetType] = 2;
-        put16(i + kNiSecMode, get16(sec));
+        const uint16_t security_mode = get16(sec);
+        put16(i + kNiSecMode, switch_lan && security_mode == 0 ? 1 : security_mode);
         i[kNiNodeMax] = static_cast<uint8_t>(std::clamp<int>(cfg[kCfgNodeMax], 1, kMaxNodes));
         i[kNiNodeCount] = 1;
-        g_address = subnet_of(i + kNiSessionId) | 1;
+        g_address = switch_lan ? local.ip : subnet_of(i + kNiSessionId) | 1;
+        g_lan_mask = local.mask;
         uint8_t* host = i + kNiNodes;
-        put32(host + kNodeAddr, g_address);
-        memcpy(host + kNodeMac, g_mac, 6);
-        host[kNodeId] = 0;
-        host[kNodeConnected] = 1;
-        memcpy(host + kNodeName, &user, kNameSize - 1);
-        put16(host + kNodeLcv, get16(cfg + kCfgLcv));
+        write_node(host, g_address, mac, user, get16(cfg + kCfgLcv));
+        if (switch_lan) {
+            for (int node = 1; node < kMaxNodes; ++node) host[node * kNodeSize + kNodeId] = node;
+            g_disconnect_reason = DisconnectReason_None;
+        }
+    }
+    if (switch_lan) {
+        lan::record("ldn", "hosting port=%u generation=%llu", lan::kPort, static_cast<unsigned long long>(generation));
+        set_state(State_AccessPointCreated);
+        try {
+            g_lan_thread = std::thread(lan_host, generation, local, g_lan_udp, g_lan_tcp);
+        } catch (const std::system_error& error) {
+            printf("[ldn_mitm] could not start the host worker: %s\n", error.what());
+            leave(false);
+            set_state(State_AccessPoint);
+            return kResultConnectionFailed;
+        }
+        const in_addr address{htonl(local.ip)};
+        char ip[INET_ADDRSTRLEN]{};
+        inet_ntop(AF_INET, &address, ip, sizeof ip);
+        printf("[ldn_mitm] hosting on %s, UDP/TCP port %u\n", ip, lan::kPort);
+        return ResultSuccess;
     }
     ensure_helper();
     const uint16_t port = listen_port();
@@ -1413,16 +1918,22 @@ Ipv4Address MakeIpv4Address(unsigned char a, unsigned char b, unsigned char c, u
 Ipv4Address MakeBroadcastAddress(Ipv4Address address, SubnetMask mask) { return {address.raw | ~mask.raw}; }
 
 Result Initialize() {
+    const auto lifecycle = lock_lan_lifecycle();
     init_mac();
     if (!initialized()) set_state(State_Initialized);
     return ResultSuccess;
 }
 
 void Finalize() {
-    leave(true);
+    const auto lifecycle = lock_lan_lifecycle();
+    leave(true, "Finalize");
     g_state = State_None;
     nnsdk::activity_state().keep_running(false);
     g_state_event = nullptr;  // (the game destroys it afterwards)
+    if (lan::enabled()) {
+        std::lock_guard lock(g_mu);
+        g_found.clear();
+    }
 }
 
 State GetState() { return static_cast<State>(g_state.load()); }
@@ -1430,30 +1941,36 @@ State GetState() { return static_cast<State>(g_state.load()); }
 void AttachStateChangeEvent(os::SystemEventType* event) { g_state_event = event; }
 
 Result OpenAccessPoint() {
+    const auto lifecycle = lock_lan_lifecycle();
     if (!initialized()) return kResultBadState;
+    if (lan::enabled() && g_state != State_AccessPoint) leave(false);
     set_state(State_AccessPoint);
     return ResultSuccess;
 }
 
 Result CloseAccessPoint() {
+    const auto lifecycle = lock_lan_lifecycle();
     const int s = g_state.load();
     if (s == State_AccessPoint || s == State_AccessPointCreated) {
-        leave(true);
+        leave(true, "CloseAccessPoint");
         set_state(State_Initialized);
     }
     return ResultSuccess;
 }
 
 Result OpenStation() {
+    const auto lifecycle = lock_lan_lifecycle();
     if (!initialized()) return kResultBadState;
+    if (lan::enabled() && g_state != State_Station) leave(false);
     set_state(State_Station);
     return ResultSuccess;
 }
 
 Result CloseStation() {
+    const auto lifecycle = lock_lan_lifecycle();
     const int s = g_state.load();
     if (s == State_Station || s == State_StationConnected) {
-        leave(true);
+        leave(true, "CloseStation");
         set_state(State_Initialized);
     }
     return ResultSuccess;
@@ -1469,8 +1986,9 @@ Result CreateNetworkPrivate(const NetworkConfig& config, const SecurityConfig& s
 }
 
 Result DestroyNetwork() {
+    const auto lifecycle = lock_lan_lifecycle();
     if (g_state.load() != State_AccessPointCreated) return ResultSuccess;
-    leave(true);
+    leave(true, "DestroyNetwork");
     set_state(State_AccessPoint);
     return ResultSuccess;
 }
@@ -1482,6 +2000,10 @@ Result SetAdvertiseData(const void* data, size_t size) {
         put16(g_info.data() + kNiAdvSize, static_cast<uint16_t>(size));
         memset(g_info.data() + kNiAdv, 0, kAdvertiseDataSizeMax);
         if (size) memcpy(g_info.data() + kNiAdv, data, size);
+        if (lan::enabled()) {
+            g_lan_sync_pending = g_state == State_AccessPointCreated;
+            return ResultSuccess;
+        }
     }
     if (g_state.load() == State_AccessPointCreated) broadcast_info();
     return ResultSuccess;
@@ -1490,6 +2012,7 @@ Result SetAdvertiseData(const void* data, size_t size) {
 Result SetStationAcceptPolicy(AcceptPolicy policy) {
     std::lock_guard lock(g_mu);
     g_info[kNiAcceptPolicy] = static_cast<uint8_t>(policy);
+    if (lan::enabled() && g_state == State_AccessPointCreated) g_lan_sync_pending = true;
     return ResultSuccess;
 }
 
@@ -1497,6 +2020,11 @@ Result Reject(Ipv4Address address) {
     std::shared_ptr<Link> link;
     {
         std::lock_guard lock(g_mu);
+        if (lan::enabled()) {
+            for (const auto& station : g_lan_stations)
+                if (station.fd >= 0 && station.address == address.raw) ::shutdown(station.fd, SHUT_RDWR);
+            return ResultSuccess;
+        }
         for (auto& l : g_links)
             if (l->address == address.raw) link = l;
     }
@@ -1517,14 +2045,15 @@ Result Connect(const NetworkInfo& info, const SecurityConfig&, const UserConfig&
     return connect(reinterpret_cast<const uint8_t*>(&info) + kNiSessionId, user, static_cast<uint16_t>(lcv));
 }
 
-Result ConnectPrivate(const NetworkConfig&, const SecurityConfig&, const SecurityParameter& parameter,
+Result ConnectPrivate(const NetworkConfig& config, const SecurityConfig&, const SecurityParameter& parameter,
                       const UserConfig& user, int lcv, ConnectOption) {
-    return connect(reinterpret_cast<const uint8_t*>(&parameter) + 16, user, static_cast<uint16_t>(lcv));
+    return connect(reinterpret_cast<const uint8_t*>(&parameter) + 16, user, static_cast<uint16_t>(lcv), &config);
 }
 
 Result Disconnect() {
+    const auto lifecycle = lock_lan_lifecycle();
     if (g_state.load() == State_StationConnected) {
-        leave(true);
+        leave(true, "Disconnect");
         g_disconnect_reason = DisconnectReason_User;
         set_state(State_Station);
     }
@@ -1535,6 +2064,12 @@ DisconnectReason GetDisconnectReason() { return static_cast<DisconnectReason>(g_
 
 Result GetIpv4Address(Ipv4Address* address, SubnetMask* mask) {
     std::lock_guard lock(g_mu);
+    if (lan::enabled()) {
+        const auto local = g_address ? lan::Address{g_address, g_lan_mask} : lan::interface_address();
+        address->raw = local.ip;
+        mask->raw = local.mask;
+        return local.ip ? ResultSuccess : kResultBadState;
+    }
     const int s = g_state.load();
     if ((s != State_AccessPointCreated && s != State_StationConnected) || !g_address) {
         address->raw = mask->raw = 0;
@@ -1593,11 +2128,19 @@ bool active() {
     return (s == State_AccessPointCreated || s == State_StationConnected) && g_address != 0;
 }
 
-uint32_t own_address() { return active() ? g_address : 0; }
+uint32_t own_address() { return active() ? g_address.load() : 0; }
 
 bool in_network(uint32_t address) {
-    if (!active()) return false;
+    if (lan::enabled() || !active()) return false;
     return address == 0xFFFFFFFFu || (address & 0xFFFF0000u) == 0xA9FE0000u;
+}
+
+bool lan_destination(uint32_t& address) {
+    if (!lan::enabled() || !active()) return false;
+    const lan::Address local{g_address, g_lan_mask};
+    if (!local.ip || !local.mask) return false;
+    if (address == INADDR_BROADCAST) address = local.broadcast();
+    return address == local.ip || address == local.broadcast() || local.peer(address);
 }
 
 uint16_t helper_port() { return g_helper_port.load(); }

@@ -6,6 +6,7 @@ import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.widget.Toast;
 import android.graphics.PixelFormat;
 import android.os.Bundle;
@@ -151,6 +152,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         return lua;
     }
     private boolean shown;
+    private LanDiagnostics lanDiagnostics;
     private Vibrator vibrator;
     private Rumble rumbler;  // the controller's motors (Rumble.java)
     private InputManager inputs;
@@ -216,7 +218,12 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         noteLastExit();  // (before the game starts and opens its log)
         File editorFolder = SettingsMenu.gameFolder(this);  // (an editor left open by a crash: not editing any more)
         if (editorFolder != null) new HudLayout(new Ini(editorFolder), editorFolder).setEditing(false);
+        // Switch LAN (ldn_mitm, ldn_lan.cpp): its diagnostics log, when asked for. The Wi-Fi multicast lock both kinds
+        // of Local Play need is taken below (lanLock).
+        File data = editorFolder;
+        boolean lanDiagnosticsEnabled = data != null && new Ini(data).on("ldn_mitm") && new Ini(data).on("ldn_diagnostics");
         super.onCreate(state);
+        if (lanDiagnosticsEnabled) lanDiagnostics = new LanDiagnostics(this, data);
         // Expand into the cutout (Settings → Display): the game's window over the strip beside the camera too
         File cutoutFolder = SettingsMenu.gameFolder(this);
         if (cutoutFolder != null && new Ini(cutoutFolder).on("cutout")) {
@@ -363,6 +370,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     @Override
     protected void onResume() {
         super.onResume();
+        if (lanDiagnostics != null) lanDiagnostics.activity("resumed");
         resumed = true;
         RuntimeLifecycle.update(true, false);
         if (modUi != null) modUi.onResume();
@@ -371,6 +379,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     @Override
     protected void onPause() {
+        if (lanDiagnostics != null) lanDiagnostics.activity("paused");
         if (modUi != null) modUi.onPause();
         applyTurbo(false);
         if (pad != null) pad.releaseAll();  // (un dedo que se queda en un botón al irse la app no lo deja pulsado)
@@ -447,6 +456,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     @Override
     protected void onDestroy() {
+        if (lanDiagnostics != null) lanDiagnostics.close();
         // NativeActivity will tear down the runtime. Let parked threads finish cleanup with audio paused.
         RuntimeLifecycle.update(false, true);
         if (inputs != null) inputs.unregisterInputDeviceListener(padListener);

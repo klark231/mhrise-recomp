@@ -49,8 +49,10 @@ the address of the game's object. Highlights:
   times during play.
 - `movie.cpp`: the game's video library on top of MediaCodec. The FFmpeg demuxer (`movie_ff.cpp`) is the fallback for
   phones whose extractor finds no track.
-- `ldn.cpp`, `socket.cpp`, `ldn_net.h`: Local Play over the internet, through hub servers or a direct connection. Two
-  copies on one phone work if each has its own data folder (its own user, `user_id.txt`, and its own UDP port).
+- `ldn.cpp`, `ldn_lan.cpp`, `socket.cpp`: Local Play through Recomp hub servers, a direct Recomp connection, or a Switch
+  running ldn_mitm. Switch LAN uses UDP discovery and TCP room synchronization on port 11452. The game exchanges
+  gameplay traffic using LAN addresses. Android holds a Wi-Fi multicast lock in this mode. Recomp supports two
+  copies on one phone with separate data folders, users, and UDP ports.
 - The online services (account, friends, eShop, BCAT, NSD, SSL…) answer as a console with no network, using the same
   errors the SDK gives offline, so the game takes its offline paths.
 

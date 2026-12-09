@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "nnsdk/types.h"
+#include "nnsdk/ldn_lan.h"
 
 namespace nn::err {
 
@@ -55,6 +56,9 @@ namespace {
 // Lo que la consola enseña: 2xxx-yyyy, con el módulo (+2000) y la descripción del Result.
 void log_result(const char* what, Result r) {
     printf("[err] %s %04u-%04u (0x%x)\n", what, 2000 + (r.value & 0x1FF), (r.value >> 9) & 0x1FFF, r.value);
+    if (nnsdk::ldn_lan::enabled())
+        nnsdk::ldn_lan::record("game", "error %04u-%04u (0x%x)", 2000 + (r.value & 0x1FF),
+                               (r.value >> 9) & 0x1FFF, r.value);
 }
 
 }  // namespace
@@ -98,10 +102,12 @@ void ShowError(const ErrorResultVariant& error) {
     case ErrorResultVariantState_HasErrorCode: {
         ErrorCode code = error;
         printf("[err] applet de error: %04u-%04u\n", code.category, code.number);
+        if (nnsdk::ldn_lan::enabled()) nnsdk::ldn_lan::record("game", "error %04u-%04u", code.category, code.number);
         break;
     }
     default:
         printf("[err] applet de error sin código\n");
+        if (nnsdk::ldn_lan::enabled()) nnsdk::ldn_lan::record("game", "error without a code");
     }
 }
 
