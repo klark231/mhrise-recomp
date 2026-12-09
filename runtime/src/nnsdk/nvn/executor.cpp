@@ -8304,7 +8304,10 @@ void Executor::end_hud_frame() {
     // Only a 16:9 interface stretched over a wider picture is narrowed back; when the game fits it to the window patch's
     // shape itself, what it draws is left as it is. <data>/hud_stretch (live, Display → HUD shape → Stretched):
     // stretched with the picture, as it was
-    hud_squeeze_ = !hud_ui_wide_ && std::fabs(shape - 1.0f) > 0.01f && !NVN_FLAG("hud_stretch") ? shape : 1.0f;
+    // <data>/no_native_aspect (Display → Render at the chosen shape off; read once, as the loader does): the HUD is
+    // stretched with the picture too, with nothing of the aspect ratio changed in the game
+    static const bool native_aspect = !NVN_FLAG("no_native_aspect");
+    hud_squeeze_ = native_aspect && !hud_ui_wide_ && std::fabs(shape - 1.0f) > 0.01f && !NVN_FLAG("hud_stretch") ? shape : 1.0f;
     hud_run_ = hud::Box();
     hud_run_piece_ = -1;
     hud_run_sided_ = false;

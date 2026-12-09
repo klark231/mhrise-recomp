@@ -269,11 +269,20 @@ final class SettingsMenu {
                         "resolution_648", "resolution_720"});
         exclusive(tr("Aspect ratio", "宽高比"),
                 tr("The shape of the picture on your screen. 16:9 is the game's own, with black bars at the sides on a long "
-                        + "phone. The others draw the game at that shape: 21:9 or Stretch on a long phone shows more of the world "
-                        + "at the sides, with the HUD and menus at their own shape. The game renders at the new shape from its next start "
-                        + "(until then the picture is widened from 16:9 in the village and quests).", "默认 16:9，长屏两侧留黑。其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧。立即生效（更宽的视野在村庄或任务中生效）。"),
+                        + "phone. With Render at the chosen shape on, the others draw the game at that shape: 21:9 or Stretch on "
+                        + "a long phone shows more of the world at the sides, with the HUD and menus at their own shape, from the "
+                        + "game's next start (until then the picture is widened from 16:9 in the village and quests). With it "
+                        + "off, the game's 16:9 picture is stretched to that shape.", "默认 16:9，长屏两侧留黑。开启“按所选比例渲染”时，其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧，下次启动生效（在此之前，村庄或任务中的 16:9 画面会被加宽）。关闭时，游戏的 16:9 画面被拉伸至该比例。"),
                 new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"), tr("Force 16:10", "强制 16:10"), tr("Stretch to screen", "铺满屏幕")},
                 new String[] {null, "aspect_4_3", "aspect_21_9", "aspect_16_10", "aspect_stretch"});
+        flag(tr("Render at the chosen shape", "按所选比例渲染"),
+                tr("On: with an aspect ratio other than 16:9 the game renders at that shape itself, with more of the world at "
+                        + "the sides (and HUD shape below applies). Off: the game is left as it is and draws its own 16:9 "
+                        + "picture, which is stretched to the chosen shape (Stretch fills the screen), HUD included. Takes "
+                        + "effect on the next start.",
+                        "开启：选择 16:9 以外的宽高比时，游戏直接按该比例渲染，两侧可见更多场景（下方的 HUD 形状生效）。"
+                        + "关闭：不修改游戏，游戏仍绘制 16:9 画面，再连同 HUD 拉伸至所选比例（铺满屏幕则填满）。下次启动生效。"),
+                "no_native_aspect", true);
         exclusive(tr("HUD shape", "HUD 形状"),
                 tr("How the game fills an aspect ratio other than 16:9. Original: the game renders at that shape and shows more "
                         + "of the world at the sides, with the HUD and menus at their own shape. Stretched: the game's 16:9 picture "
@@ -2525,7 +2534,7 @@ final class SettingsMenu {
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
         "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
-        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "bindless_arrays", "breadcrumbs",
+        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",

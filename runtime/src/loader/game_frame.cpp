@@ -17,6 +17,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "loader/game_window.h"
 #include "loader/imports.h"
 #include "loader/rise_build.h"
 #include "loader/tdb71.h"
@@ -256,7 +257,14 @@ size_t prepare(const Module& main) {
 }
 
 void on_update(uint64_t, uint64_t) {
-    if (g_tdb && !g_hooked) hook_begin_rendering();
+    if (!g_tdb || g_hooked) return;
+    // (Render at the chosen shape off: the camera stays the game's, so the stretched picture is just the 16:9 one)
+    if (!game_window::enabled()) {
+        g_hooked = true;
+        printf("[wide] rendering at the chosen shape is off: the camera stays the game's\n");
+        return;
+    }
+    hook_begin_rendering();
 }
 
 }  // namespace game_frame
