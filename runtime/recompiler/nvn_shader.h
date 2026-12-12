@@ -139,6 +139,14 @@ struct Options {
     // de un switch, el driver de Qualcomm dejaba los pesos a cero (NaN en todo el grupo). Solo si se demuestra que las
     // ventanas de las invocaciones no se solapan (nvn_shader.cpp, shared_to_local). <datos>/no_private_shared: como antes.
     bool shared_to_local = true;
+    // Mali (ARM's driver): sin/cos of a big angle (a time in seconds times a speed, after some minutes of play) come out
+    // wrong, and glittering surfaces and lights then blow up into huge glows (GOD EATER 3's floors on MediaTek, from its
+    // port). precise_trig takes each angle down to [-pi, pi] first, in fp32 (x - 2pi * round(x / 2pi), the 2pi in two
+    // parts). finite_colors: a pixel shader's colours with NaN as 0 and no bigger than 65504 (the most an RGBA16F target
+    // holds), so one bad pixel can't spread through the bloom. Both on Mali unless <data>/no_mali_trig,
+    // <data>/no_mali_finite (at translation).
+    bool precise_trig = false;
+    bool finite_colors = false;
     // Etapas (bit 1 << Stage) cuyo SPIR-V se pasa por el optimizador de SPIRV-Tools (spirv_opt.cpp: el -O de spirv-opt
     // sin tocar la interfaz ni los bindings) antes de devolverlo. El driver de Qualcomm compila mal el flujo con banderas
     // que deja Eden al estructurar los gotos (un BRX deshecho: el skinning de la cara del cazador, 793657b4, tomaba el

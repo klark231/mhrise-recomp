@@ -314,6 +314,10 @@ final class ModFiles {
                 description += " (" + RiseTexture.bigger + " textures kept at their PC size: no smaller copy in them)";
             if (PcPak.unnamed > 0)
                 description += " (" + PcPak.unnamed + " of the .pak's files left out: no known name)";
+            if (PcPrefabs.dropped > 0)
+                description += " (" + PcPrefabs.dropped + " PC prefab" + (PcPrefabs.dropped == 1 ? "" : "s")
+                        + " left out: they don't work on the Switch" + (PcPrefabs.moved > 0 ? "; " + PcPrefabs.moved
+                        + " model files moved to the folder the prefab named" : "") + ")";
             if (PcLooseMod.unmatched > 0)
                 description += " (" + PcLooseMod.unmatched + " class versions not found in the Switch game: a weapon "
                         + "or prefab may not load)";

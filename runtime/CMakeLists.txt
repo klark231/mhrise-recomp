@@ -81,6 +81,7 @@ add_library(nnsdk SHARED
   src/nnsdk/hid_vibration.cpp
   src/nnsdk/image.cpp
   src/nnsdk/ldn.cpp
+  src/nnsdk/ldn_lan.cpp
   src/nnsdk/libc_file.cpp
   src/nnsdk/libc_thread.cpp
   src/nnsdk/movie_ff.cpp
@@ -146,6 +147,8 @@ add_library(loader_core OBJECT
   src/loader/stub_dispatch.S
   src/loader/tls.cpp
   src/loader/tls_slow.S
+  src/loader/spin.cpp
+  src/loader/spin_slow.S
   src/loader/probe.cpp
   src/loader/game_frame.cpp
   src/loader/game_window.cpp
@@ -186,7 +189,7 @@ if(MHRISE_LUA_DEBUG)
   target_include_directories(rise_lua PUBLIC "${lua54_SOURCE_DIR}/src")
   target_compile_definitions(loader_core PUBLIC MHRISE_LUA_DEBUG)
   target_sources(loader_core PRIVATE src/loader/tdb_lua.cpp src/loader/lua_mod_hooks.cpp src/loader/live_read.cpp
-    src/loader/application_lua.cpp src/loader/quest_loader.cpp src/loader/map_fix.cpp src/loader/hud_layout.cpp src/loader/other_hunters.cpp src/loader/lua_frame_gc.cpp src/loader/lua_values.cpp src/loader/mod_ui.cpp src/loader/lua_data.cpp src/loader/mod_sound.cpp
+    src/loader/application_lua.cpp src/loader/quest_loader.cpp src/loader/map_fix.cpp src/loader/wide_screens.cpp src/loader/hud_layout.cpp src/loader/other_hunters.cpp src/loader/lua_frame_gc.cpp src/loader/lua_values.cpp src/loader/mod_ui.cpp src/loader/lua_data.cpp src/loader/mod_sound.cpp
     src/loader/lua_native_hooks.cpp src/loader/lua_explorer.cpp src/loader/native_hook.cpp src/loader/native_hook.S)
   target_link_libraries(loader_core PUBLIC rise_lua rise_imgui_ui nlohmann_json::nlohmann_json log jnigraphics aaudio mediandk z)  # (jnigraphics: d2d images; aaudio, mediandk, z: mod sounds)
 endif()

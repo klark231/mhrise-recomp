@@ -269,11 +269,20 @@ final class SettingsMenu {
                         "resolution_648", "resolution_720"});
         exclusive(tr("Aspect ratio", "宽高比"),
                 tr("The shape of the picture on your screen. 16:9 is the game's own, with black bars at the sides on a long "
-                        + "phone. The others draw the game at that shape: 21:9 or Stretch on a long phone shows more of the world "
-                        + "at the sides, with the HUD and menus at their own shape. The game renders at the new shape from its next start "
-                        + "(until then the picture is widened from 16:9 in the village and quests).", "默认 16:9，长屏两侧留黑。其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧。立即生效（更宽的视野在村庄或任务中生效）。"),
+                        + "phone. With Render at the chosen shape on, the others draw the game at that shape: 21:9 or Stretch on "
+                        + "a long phone shows more of the world at the sides, with the HUD and menus at their own shape, from the "
+                        + "game's next start (until then the picture is widened from 16:9 in the village and quests). With it "
+                        + "off, the game's 16:9 picture is stretched to that shape.", "默认 16:9，长屏两侧留黑。开启“按所选比例渲染”时，其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧，下次启动生效（在此之前，村庄或任务中的 16:9 画面会被加宽）。关闭时，游戏的 16:9 画面被拉伸至该比例。"),
                 new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"), tr("Force 16:10", "强制 16:10"), tr("Stretch to screen", "铺满屏幕")},
                 new String[] {null, "aspect_4_3", "aspect_21_9", "aspect_16_10", "aspect_stretch"});
+        flag(tr("Render at the chosen shape", "按所选比例渲染"),
+                tr("On: with an aspect ratio other than 16:9 the game renders at that shape itself, with more of the world at "
+                        + "the sides (and HUD shape below applies). Off: the game is left as it is and draws its own 16:9 "
+                        + "picture, which is stretched to the chosen shape (Stretch fills the screen), HUD included. Takes "
+                        + "effect on the next start.",
+                        "开启：选择 16:9 以外的宽高比时，游戏直接按该比例渲染，两侧可见更多场景（下方的 HUD 形状生效）。"
+                        + "关闭：不修改游戏，游戏仍绘制 16:9 画面，再连同 HUD 拉伸至所选比例（铺满屏幕则填满）。下次启动生效。"),
+                "no_native_aspect", true);
         exclusive(tr("HUD shape", "HUD 形状"),
                 tr("How the game fills an aspect ratio other than 16:9. Original: the game renders at that shape and shows more "
                         + "of the world at the sides, with the HUD and menus at their own shape. Stretched: the game's 16:9 picture "
@@ -730,42 +739,79 @@ final class SettingsMenu {
                 "single_thread_pipelines", false);
     }
 
-    // The shader pack (ShaderPack): the game's compute shaders translated ahead in the background, so the first time a
-    // hunt needs one it is read from the cache instead of freezing the game while it's translated
+    // The shader packs (ShaderPack, program.cpp): every shader the game uses kept as it's first used, every shader in the
+    // game files made on the phone (ShaderPackBuilder), translated ahead in the background so new places and effects
+    // don't stutter the first time; and the caches to carry to a new build or another phone
     private void shaderPack() {
         File data = gameFolder(activity);
         if (data == null) return;
         ShaderPack.Info pack = ShaderPack.installed(data);
-        if (pack != null) {
-            long done = Math.min(ShaderPack.done(data), pack.warm);
-            note(tr("Shader pack: ", "着色器包：") + ShaderPack.describe(pack)
-                    + (done >= pack.warm ? tr("; all built.", "；已全部编译。")
-                                         : tr("; ", "；") + done + tr(" built so far.", " 个已编译。")));
+        ShaderPack.Info whole = ShaderPack.read(new File(data, ShaderPack.GAME));
+        long done = ShaderPack.done(data);
+        if (whole != null) {
+            note(tr("All of the game's shaders: ", "游戏全部着色器：") + whole.shaders + tr(" (", "（") + whole.computes
+                    + tr(" compute; made from your game files)", " 个计算着色器；由游戏文件生成）")
+                    + (pack != null ? tr("; the ones you've seen: ", "；已遇到的：") + pack.shaders : "")
+                    + tr(". Prepared so far: ", "。已预先编译：") + done + tr(".", "。"));
+        } else if (pack != null) {
+            note(tr("Shader pack: ", "着色器包：") + ShaderPack.describe(pack) + tr("; ", "；") + done
+                    + tr(" prepared so far. Make the rest from your game files below.", " 个已预先编译。可在下方由游戏文件生成其余着色器。"));
         } else {
-            note(tr("No shader pack. With one, the game's compute shaders are translated ahead in the background (from a "
-                            + "minute after the start), so the first big effects of a hunt don't freeze the game. Make it from "
-                            + "your own game files with tools/rise_shader_pack.py.",
-                    "尚无着色器包。添加后会在后台提前翻译游戏的计算着色器（启动约一分钟后开始），狩猎中首次出现的大型特效不再卡顿。可用 tools/rise_shader_pack.py 从你自己的游戏文件生成。"));
+            note(tr("No shader pack from the game files yet (made on the start screen the first time, or with the button "
+                            + "below). Until then, each shader the game uses is kept as you play and prepared from the next "
+                            + "start.",
+                    "尚未由游戏文件生成着色器包（首次启动时在启动画面生成，或用下方按钮生成）。在此之前，游戏用到的着色器会在游玩时保存，并从下次启动起预先编译。"));
         }
-        action(tr("Add a shader pack (.pack or .zip)", "添加着色器包（.pack 或 .zip）"),
-                tr("Pick a rise_shaders.pack made from the game's files (or a zip with it). It replaces the one there; what "
-                        + "was already built stays.", "选择由游戏文件生成的 rise_shaders.pack（或包含它的 zip）。会替换现有的包，已编译的内容保留。"),
+        action(tr("Make the shader pack from the game files", "由游戏文件生成着色器包"),
+                tr("Reads every shader in the game's paks (the updates' and the DLC's too) into rise_shaders_game.pack, "
+                        + "with a progress bar. A few minutes. Prepared from the next start.",
+                        "读取游戏 pak（含更新和 DLC）中的全部着色器，生成 rise_shaders_game.pack，显示进度条。需要几分钟。下次启动起开始预先编译。"),
+                () -> {
+                    dialog.dismiss();
+                    activity.buildShaderPack();
+                });
+        flag(tr("Keep new shaders in the pack", "将新着色器加入包"),
+                tr("Adds each shader the game uses for the first time to rise_shaders.pack. Applies at once.",
+                        "将游戏首次使用的着色器加入 rise_shaders.pack。立即生效。"),
+                "no_shader_record", true);
+        exclusive(tr("Shader preparation", "着色器预编译"),
+                tr("Translates the packs' shaders ahead, so they're ready when the game first asks: every compute shader "
+                        + "from 8 KB (the ones that stop a hunt), then the graphics shaders you've seen. Translations only: no "
+                        + "GPU memory, and the cache keeps only an index in RAM. Background: one thread on the slow cores, from "
+                        + "a minute after the start, only with 1.5 GB free. Fast: from the title screen, 2-4 threads, while "
+                        + "there's 1 GB free (it pauses below that). Complete: Fast, and every shader of the packs, so no draw is left out "
+                        + "waiting for a shader in the middle of a hunt; the log shows how far it is (shader warm-up: n/total). "
+                        + "Off pauses it. From the next start (Off: at once).",
+                        "预先翻译包内着色器，游戏首次需要时即可直接使用：先是 8 KB 以上的计算着色器（狩猎中会卡顿的那些），再是你已遇到的图形着色器。仅翻译：不占 GPU 显存，缓存在内存中只保留索引。"
+                                + "后台：启动约一分钟后，用一个小核线程，仅在可用内存 1.5 GB 以上时进行。快速：从标题画面开始，2-4 个线程，可用内存 1 GB 以上时进行（低于则暂停）。完整：快速，并翻译包内全部着色器，狩猎中不再因等待着色器而漏画；日志显示进度（shader warm-up: n/total）。关闭即暂停。下次启动生效（关闭立即生效）。"),
+                new String[] {tr("Background", "后台"), tr("Fast (before playing)", "快速（游玩前）"),
+                        tr("Complete (every shader)", "完整（全部着色器）"), tr("Off", "关闭")},
+                new String[] {null, "shader_warmup_fast", "shader_warmup_all", "no_shader_warmup"});
+        action(tr("Import shaders (.pack or .zip)", "导入着色器（.pack 或 .zip）"),
+                tr("A rise_shaders.pack (or a zip with it) is merged into the one here. A zip exported from this menu also "
+                        + "brings its caches (translated shaders and pipeline lists), which replace these. From the next start.",
+                        "将 rise_shaders.pack（或包含它的 zip）合并到现有包中。从此菜单导出的 zip 还会带上缓存（已翻译的着色器和管线列表），并替换现有缓存。下次启动生效。"),
                 () -> {
                     dialog.dismiss();
                     activity.importShaders();
                 });
-        if (pack == null) return;
-        flag(tr("Shader pack warm-up", "着色器包预热"),
-                tr("Translates the pack's shaders in the background, on the slow cores and only with memory to spare. Off "
-                        + "pauses it. Applies at once.", "在小核后台翻译包内着色器，仅在内存充足时进行。关闭即暂停。立即生效。"),
-                "no_shader_warmup", true);
-        action(tr("Remove the shader pack", "移除着色器包"),
-                tr("Deletes rise_shaders.pack. What it built stays in the SPIR-V cache.", "删除 rise_shaders.pack。已编译的内容仍保留在 SPIR-V 缓存中。"),
+        action(tr("Export shaders (.zip)", "导出着色器（.zip）"),
+                tr("The pack, the translated shaders (spirv.bin) and the pipeline lists as one zip, to keep or to give to "
+                        + "another phone. Not the driver's own cache, which only works on this one.",
+                        "将着色器包、已翻译的着色器（spirv.bin）和管线列表打包为一个 zip，可备份或分享给其他手机。不包括仅适用于本机的驱动缓存。"),
                 () -> {
-                    ShaderPack.remove(data);
                     dialog.dismiss();
-                    new SettingsMenu(activity, cfg).show();
+                    activity.exportShaders();
                 });
+        if (pack != null || whole != null)
+            action(tr("Remove the shader packs", "移除着色器包"),
+                    tr("Deletes rise_shaders.pack and rise_shaders_game.pack. What they built stays in the SPIR-V cache.",
+                            "删除 rise_shaders.pack 和 rise_shaders_game.pack。已编译的内容仍保留在 SPIR-V 缓存中。"),
+                    () -> {
+                        ShaderPack.remove(data);
+                        dialog.dismiss();
+                        new SettingsMenu(activity, cfg).show();
+                    });
     }
 
     // Local Play over the internet (runtime/src/nnsdk/ldn.cpp): hubs created in the game's Local Play are listed on the
@@ -815,6 +861,18 @@ final class SettingsMenu {
     }
 
     private void buildMultiplayer() {
+        flag(tr("Switch LAN (ldn_mitm)", "Switch 局域网联机（ldn_mitm）"),
+                tr("Use the game's Local Play with a Switch running ldn_mitm on the same LAN. Restart the app after changing this setting.",
+                   "与运行 ldn_mitm 的 Switch 接入同一局域网后，在游戏里选择「本地联机」。更改后请重新启动应用。"),
+                "ldn_mitm", false);
+        flag(tr("LAN diagnostics", "联机诊断日志"),
+                tr("Records Wi-Fi changes, room joins and disconnect causes in lan-diagnostics.log. It only runs with Switch LAN enabled. Restart the app after changing this setting.",
+                   "将 Wi-Fi 变化、进房和断开原因记录到 lan-diagnostics.log。仅在开启 Switch 局域网联机时运行。更改后请重新启动应用。"),
+                "ldn_diagnostics", false);
+        if (has("ldn_mitm")) {
+            note(tr("Hub servers and direct host settings below apply to Recomp multiplayer.",
+                    "下方的服务器和直连主机设置用于 Recomp 联机。"));
+        }
         note(tr("Local Play over the internet: hubs you create in the game's Local Play are listed on the hub servers below, "
                 + "and searching for hubs shows the ones there. Only MH Rise players are listed (not MHGU's). No port "
                 + "forwarding needed.", "通过互联网使用「本地联机」。创建或搜索集会区域时会使用下列服务器，只显示《崛起》的玩家，无需端口转发。"));
@@ -992,6 +1050,24 @@ final class SettingsMenu {
                     dialog.dismiss();
                     activity.importModAs(uri, k == 0 ? "pc" : "switch");
                 });
+    }
+
+    private void reloadLuaMods() {
+        String message;
+        switch (ModUi.runtime()) {
+            case 0:
+                message = tr("Lua is inactive. Enable a Lua mod and restart the game.", "Lua 运行时未启动。请启用 Lua MOD 后重启游戏。");
+                break;
+            case 1:
+                message = tr("Scripts will load when you enter the village or a quest.", "进入村庄或任务后，Lua 脚本会自动加载。");
+                break;
+            default:
+                message = activity.reloadScripts()
+                        ? tr("Lua reload requested. See Debug → Lua / TDB for the result.", "已请求热重载，结果可在「调试 → Lua / TDB」查看。")
+                        : tr("Couldn't queue the Lua reload request.", "未能提交 Lua 热重载请求。");
+                break;
+        }
+        android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_LONG).show();
     }
 
     // Game files changed: restart now (losing what isn't saved), or later from Mods & cheats
@@ -2068,6 +2144,9 @@ final class SettingsMenu {
                 dialog.dismiss();
                 activity.showModUi();
             });
+            action(tr("Reload Lua mods", "热重载 Lua MOD"),
+                    tr("Rerun enabled Lua scripts. A mod's game files (PAK) load on the next start.",
+                            "重新执行已启用的 Lua 脚本。MOD 的游戏文件（PAK）需重启游戏后加载。"), this::reloadLuaMods);
             if (folder != null) {
                 int[] keys = ModUi.hotkey(ini);
                 action(tr("MOD UI controller hotkey: ", "MOD 界面手柄快捷键：") + hotkeyName(keys),
@@ -2524,8 +2603,9 @@ final class SettingsMenu {
 
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
+        "ldn_mitm", "ldn_diagnostics",
         "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
-        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "bindless_arrays", "breadcrumbs",
+        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",

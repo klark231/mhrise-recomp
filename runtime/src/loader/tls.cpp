@@ -131,7 +131,7 @@ bool patch(Module& mod, std::string& err) {
         const uint32_t n = insn & 31;
         if (n == 31) continue;
         auto* stub = reinterpret_cast<uint32_t*>(mod.patch_area + kVeneerSize + count * kStubSize);
-        if (reinterpret_cast<uint8_t*>(stub + kStubSize / 4) > mod.base - Module::kProbeAreaSize) {
+        if (reinterpret_cast<uint8_t*>(stub + kStubSize / 4) > mod.base - Module::kProbeAreaSize - Module::kSpinAreaSize) {
             err = mod.name + ": no caben los stubs de TLS";
             return false;
         }

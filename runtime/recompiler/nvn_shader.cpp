@@ -522,6 +522,28 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
         runtime.convert_depth_mode = options.convert_depth_mode;
         Shader::Backend::Bindings bindings{};
         bindings.unified = base;
+        // Options::precise_trig / finite_colors (Mali)
+        if (options.precise_trig || options.finite_colors) {
+            for (Shader::IR::Block* block : program.post_order_blocks)
+                for (Shader::IR::Inst& inst : block->Instructions()) {
+                    const Shader::IR::Opcode op = inst.GetOpcode();
+                    if (options.precise_trig && (op == Shader::IR::Opcode::FPSin || op == Shader::IR::Opcode::FPCos)) {
+                        Shader::IR::IREmitter ir{*block, Shader::IR::Block::InstructionList::s_iterator_to(inst)};
+                        const Shader::IR::F32 x{inst.Arg(0)};
+                        const Shader::IR::F32 turns{ir.FPRoundEven(ir.FPMul(x, ir.Imm32(0.159154943091895f)))};
+                        // x - turns * 2pi, with 2pi = 6.28318548202514648 - 1.7484555e-7 (Cody-Waite)
+                        const Shader::IR::F32 a{ir.FPFma(turns, ir.Imm32(-6.28318548202514648f), x)};
+                        const Shader::IR::F32 b{ir.FPFma(turns, ir.Imm32(1.7484555e-7f), a)};
+                        inst.SetArg(0, b);
+                    } else if (options.finite_colors && out.stage == Stage::Fragment &&
+                               op == Shader::IR::Opcode::SetFragColor) {
+                        Shader::IR::IREmitter ir{*block, Shader::IR::Block::InstructionList::s_iterator_to(inst)};
+                        const Shader::IR::F32 v{inst.Arg(2)};
+                        const Shader::IR::F32 clamped{ir.FPClamp(v, ir.Imm32(-65504.0f), ir.Imm32(65504.0f))};
+                        inst.SetArg(2, ir.Select(ir.FPIsNan(v), ir.Imm32(0.0f), clamped));
+                    }
+                }
+        }
         out.spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
         move_arrays_to_bindless_set(out);
         if (options.optimize_stages >> static_cast<uint32_t>(out.stage) & 1) {

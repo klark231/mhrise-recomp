@@ -19,6 +19,7 @@
 #include "loader/imports.h"
 #include "loader/nso.h"
 #include "loader/probe.h"
+#include "loader/spin.h"
 #include "loader/tls.h"
 #include "nnsdk/host.h"
 
@@ -152,10 +153,10 @@ int nier_run(const RunConfig& cfg) {
 #endif
     const size_t frame_update = game_frame::prepare(g_main);  // (the same function: one hook for both)
     const size_t player_update = frame_update ? frame_update : lua_update;
-    if (!relocate(g_main, resolve, err) || !probe::install(g_main, err, player_update, lua_update != 0) ||
-        !tls::patch(g_main, err) ||
-        !protect(g_main, err))
+    if (!relocate(g_main, resolve, err) || !probe::install(g_main, err, player_update, lua_update != 0))
         die(err);
+    spin::patch(g_main);  // (before tls::patch, which protects the patch area)
+    if (!tls::patch(g_main, err) || !protect(g_main, err)) die(err);
     report_imports(cfg.list_stubs);
 
     NnsdkHost host{};

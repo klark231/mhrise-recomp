@@ -3,7 +3,9 @@
 // Primer paso: se presenta el último ClearColor que el juego hizo sobre la textura.
 
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 
 #include <algorithm>
 #include <atomic>
@@ -704,6 +706,138 @@ std::atomic<int64_t> g_frame_period_ns{33'333'333};
 int64_t nvn::frame_period_ns() { return g_frame_period_ns.load(std::memory_order_relaxed); }
 
 namespace {
+// Present times on the panel's refresh grid. Without them a capped game is paced by a CPU sleep and FIFO only
+// guarantees "no faster than one a refresh", so a 30 fps cap on a 60 Hz panel shows its frames 1 and 2 refreshes
+// apart now and then, which reads as judder even at a steady 30 (and a 60 fps cap on a 120 Hz panel does the same).
+// When the frame period is a whole number of refreshes (2 or more), each picture gets a desired present time one
+// period after the one before, and the times the screen really showed them (VK_GOOGLE_display_timing) pull the grid
+// onto the real vblanks. Other periods (45 fps on 60 Hz) and a game at one refresh per frame go out untimed, as
+// before. The window also gets the game's frame rate so the system may run the panel at it.
+// Switch: no_present_grid in mhr.ini turns it off.
+class GridPacer {
+public:
+    // Fills `when` for the frame about to be presented; false: present it untimed.
+    bool next(VkContext* c, nvn::Window& w, int64_t period_ns, VkPresentTimeGOOGLE& when) {
+        if (NVN_FLAG("no_present_grid") || !c->display_timing) return false;
+        if (w.swapchain != swap_) start(c, w.swapchain);
+        frame_rate(w, period_ns);
+        if (++presents_ == requery_at_) requery(c, w.swapchain);
+        if (refresh_ <= 0) return false;
+        const double holds = static_cast<double>(period_ns) / static_cast<double>(refresh_);
+        const int n = static_cast<int>(std::lround(holds));
+        if (n < 2 || std::fabs(holds - n) > 0.08) {
+            last_ = 0;
+            return false;
+        }
+        drain(c, w.swapchain);
+        const int64_t now = mono_ns(), step = n * refresh_;
+        int64_t desired = last_ ? last_ + step : now;
+        if (desired + refresh_ / 2 < now || desired > now + 2 * step) desired = now;  // late, or far ahead: start over
+        last_ = desired;
+        const uint32_t id = 0x80000001u + 2 * counter_++;  // odd with the top bit: LsfgPacer's ids never look like these
+        sent_[(id >> 1) % kRing] = {id, desired};
+        when.presentID = id;
+        when.desiredPresentTime = static_cast<uint64_t>(std::max<int64_t>(desired - refresh_ / 2, 0));
+        if (logged_n_ != n) {
+            logged_n_ = n;
+            NVN_LOG("present grid: %d refreshes of %.2f ms a frame (%.1f fps)\n", n, refresh_ / 1e6,
+                    1e9 / step);
+        }
+        return true;
+    }
+
+private:
+    static constexpr uint32_t kRing = 64;
+    struct Sent {
+        uint32_t id = 0;
+        int64_t desired = 0;
+    };
+    static int64_t mono_ns() {
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+    }
+    void start(VkContext* c, VkSwapchainKHR swap) {
+        swap_ = swap;
+        last_ = 0;
+        presents_ = 0;
+        requery_at_ = 30;
+        get_past_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+            vkGetDeviceProcAddr(c->device, "vkGetPastPresentationTimingGOOGLE"));
+        refresh_ = 0;
+        read_refresh(c, swap);
+    }
+    void read_refresh(VkContext* c, VkSwapchainKHR swap) {
+        auto get = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+            vkGetDeviceProcAddr(c->device, "vkGetRefreshCycleDurationGOOGLE"));
+        VkRefreshCycleDurationGOOGLE d{};
+        int64_t r = 0;
+        if (get && get(c->device, swap, &d) == VK_SUCCESS && d.refreshDuration >= 4'000'000 &&
+            d.refreshDuration <= 50'000'000)
+            r = static_cast<int64_t>(d.refreshDuration);
+        if (r != refresh_) {
+            if (r) NVN_LOG("present grid: the screen refreshes every %.2f ms (%.0f Hz)\n", r / 1e6, 1e9 / r);
+            refresh_ = r;
+            last_ = 0;
+        }
+    }
+    // The panel may change its own mode after a window frame rate change (LTPO, thermal): read its period again every
+    // 30 presents for 300, then every 600.
+    void requery(VkContext* c, VkSwapchainKHR swap) {
+        read_refresh(c, swap);
+        requery_at_ = presents_ + (presents_ < 300 ? 30 : 600);
+    }
+    // What the screen really did with the pictures we timed: move the grid by an eighth of how far each was off.
+    void drain(VkContext* c, VkSwapchainKHR swap) {
+        if (!get_past_) return;
+        uint32_t n = 0;
+        get_past_(c->device, swap, &n, nullptr);
+        n = std::min<uint32_t>(n, 16);
+        VkPastPresentationTimingGOOGLE past[16];
+        if (!n || get_past_(c->device, swap, &n, past) < 0) return;
+        for (uint32_t k = 0; k < n; k++) {
+            const Sent& s = sent_[(past[k].presentID >> 1) % kRing];
+            if (!(past[k].presentID & 0x80000000u) || s.id != past[k].presentID || !past[k].actualPresentTime) continue;
+            const int64_t err = static_cast<int64_t>(past[k].actualPresentTime) - s.desired;
+            if (std::llabs(err) < refresh_ && last_) last_ += err / 8;
+        }
+    }
+    // The game's frame rate as the window's: the highest it ran at in the last 5 s (a 60 <-> 30 switch every few
+    // seconds must not send an LTPO panel up and down with it).
+    void frame_rate(nvn::Window& w, int64_t period_ns) {
+        const int fps = period_ns > 0 ? static_cast<int>(1e9 / static_cast<double>(period_ns) + 0.5) : 0;
+        if (fps < 10 || fps > 240 || !w.native_window) return;
+        const int64_t now = mono_ns();
+        if (fps >= top_ || now - top_at_ > 5'000'000'000) {
+            top_ = fps;
+            top_at_ = now;
+        }
+        if (top_ == set_ && w.native_window == set_for_) return;
+        using SetRate = int (*)(ANativeWindow*, float, int8_t);
+        static SetRate set_rate = [] {
+            void* h = dlopen("libnativewindow.so", RTLD_NOW);  // API 30; -landroid doesn't carry it
+            return h ? reinterpret_cast<SetRate>(dlsym(h, "ANativeWindow_setFrameRate")) : nullptr;
+        }();
+        const int r = set_rate ? set_rate(static_cast<ANativeWindow*>(w.native_window), static_cast<float>(top_), 1) : -1;
+        NVN_LOG("present grid: window frame rate %d fps%s\n", top_, r ? " (not taken)" : "");
+        set_ = top_;
+        set_for_ = w.native_window;
+        requery_at_ = presents_ + 30;  // the panel may switch within a few frames
+    }
+
+    VkSwapchainKHR swap_ = VK_NULL_HANDLE;
+    PFN_vkGetPastPresentationTimingGOOGLE get_past_ = nullptr;
+    int64_t refresh_ = 0, last_ = 0, top_at_ = 0;
+    uint64_t presents_ = 0, requery_at_ = 30;
+    uint32_t counter_ = 0;
+    int top_ = 0, set_ = 0, logged_n_ = 0;
+    void* set_for_ = nullptr;
+    Sent sent_[kRing];
+};
+GridPacer g_grid_pacer;
+}  // namespace
+
+namespace {
 // The picture on screen: frame generation's pictures, then the real one (blit to a swapchain image and present). On
 // NvnSubmit after the pacing, or with asynchronous presentation on the Presenter thread (see nvn::present).
 void show(nvn::Window& w, nvn::Texture* t) {
@@ -794,6 +928,10 @@ void show(nvn::Window& w, nvn::Texture* t) {
         when.presentID = generated_id + 1;  // par: el real detrás del generado generated_id
         when.desiredPresentTime =
             static_cast<uint64_t>(generated_ns + lsfg::spacing_ns() + g_lsfg_pacer.margin_ns(c->device, w.swapchain));
+        times.swapchainCount = 1;
+        times.pTimes = &when;
+        pi.pNext = &times;
+    } else if (!generated_ns && g_grid_pacer.next(c, w, g_frame_period_ns.load(std::memory_order_relaxed), when)) {
         times.swapchainCount = 1;
         times.pTimes = &when;
         pi.pNext = &times;

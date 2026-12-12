@@ -4,31 +4,48 @@ import android.content.ContentResolver;
 import android.net.Uri;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
-// The shader pack the warm-up reads (runtime/src/nnsdk/nvn/program.cpp, warmup_loop): <data>/rise_shaders.pack, the
-// game's shaders as tools/rise_shader_pack.py takes them out of the game's own files. "RSPK", version 1 and the count,
-// then per shader its print (8 bytes), stage (4: 5 is compute), code size (4), the 0x880-byte control section and the
-// code. Settings → Memory and shaders adds one (the .pack, or a zip with it) or removes it.
+// The shader packs and the caches they go with (runtime/src/nnsdk/nvn/program.cpp, record_shader and warmup_loop):
+// <data>/rise_shaders.pack is the game's shaders in the "RSPK" format (version 1 and the count, then per shader its print
+// (8 bytes), stage (4: 5 is compute), code size (4), the 0x880-byte control section and the code). The runtime adds each
+// shader the game uses; tools/rise_shader_pack.py makes one from the game's files on a PC, and ShaderPackBuilder makes
+// rise_shaders_game.pack with every one of them on the phone. Settings → Memory and shaders:
+//  - import a .pack, or a zip with one (merged into the one here, each shader once) and, in a zip this exported, the
+//    translated shaders (spirv.bin) and the pipeline lists (pipelines_estado.bin, pipelines_recent.bin), which replace
+//    these. A spirv.bin from another build of the runtime is emptied by it at the next start (the packs then build it
+//    again in the background); the pipeline lists work with any.
+//  - export all of that as one zip, to keep or give to another phone.
 final class ShaderPack {
     private ShaderPack() {}
 
     static final String NAME = "rise_shaders.pack", DONE = "spirv_warm.done";
+    // Every shader of the game, made on the phone from its files (ShaderPackBuilder); the warm-up reads it after NAME
+    static final String GAME = "rise_shaders_game.pack";
+    // What an export carries besides the pack. Not pipelines.bin: that is the driver's own cache, of no use to another.
+    static final String[] CACHES = {"spirv.bin", "pipelines_estado.bin", "pipelines_recent.bin"};
     private static final int CONTROL = 0x880, WARM_MIN = 8 << 10;  // (as the warm-up: computes from 8 KB)
 
     static final class Info {
-        int shaders, computes, warm;  // warm: the computes the warm-up builds
+        int shaders, computes, warm;  // warm: the computes the warm-up builds by default
         long bytes;
     }
 
@@ -59,7 +76,8 @@ final class ShaderPack {
                 }
             }
             info.bytes = length;
-            return at == length ? info : null;
+            // (the runtime may be appending one right now: what's past the count is that one)
+            return info;
         } catch (IOException e) {
             return null;
         }
@@ -76,13 +94,81 @@ final class ShaderPack {
     }
 
     static String describe(Info i) {
-        return String.format(Locale.ROOT, "%d shaders (%.0f MB), %d for the warm-up", i.shaders, i.bytes / 1048576.0, i.warm);
+        return String.format(Locale.ROOT, "%d shaders (%.1f MB)", i.shaders, i.bytes / 1048576.0);
     }
 
-    // The picked file (a .pack, or a zip with one in it) as <data>/rise_shaders.pack, once it reads as a whole pack.
-    // The warm-up's progress starts over with a new pack: what it built stays in the SPIR-V cache either way.
+    // The prints in a pack
+    private static Set<Long> prints(File pack) throws IOException {
+        Set<Long> out = new HashSet<>();
+        try (RandomAccessFile f = new RandomAccessFile(pack, "r")) {
+            byte[] head = new byte[16];
+            ByteBuffer b = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN);
+            f.readFully(head, 0, 12);
+            long count = b.getInt(8) & 0xFFFFFFFFL, at = 12;
+            for (long k = 0; k < count; k++) {
+                f.seek(at);
+                f.readFully(head);
+                out.add(b.getLong(0));
+                at += 16 + CONTROL + (b.getInt(12) & 0xFFFFFFFFL);
+            }
+        }
+        return out;
+    }
+
+    // `from`'s shaders that `into` lacks, added to it (the count in its header goes up); how many
+    private static int merge(File from, File into) throws IOException {
+        if (!into.isFile()) {
+            Files.copy(from.toPath(), into.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            Info i = read(into);
+            return i != null ? i.shaders : 0;
+        }
+        Set<Long> have = prints(into);
+        int added = 0;
+        try (RandomAccessFile in = new RandomAccessFile(from, "r"); RandomAccessFile out = new RandomAccessFile(into, "rw")) {
+            byte[] head = new byte[16];
+            ByteBuffer b = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN);
+            in.readFully(head, 0, 12);
+            long count = b.getInt(8) & 0xFFFFFFFFL, at = 12;
+            byte[] countBytes = new byte[4];
+            out.seek(8);
+            out.readFully(countBytes);
+            long total = ByteBuffer.wrap(countBytes).order(ByteOrder.LITTLE_ENDIAN).getInt(0) & 0xFFFFFFFFL;
+            long end = 12;  // the end of `into`'s own shaders
+            for (long k = 0; k < total; k++) {
+                out.seek(end + 12);
+                out.readFully(countBytes);
+                end += 16 + CONTROL + (ByteBuffer.wrap(countBytes).order(ByteOrder.LITTLE_ENDIAN).getInt(0) & 0xFFFFFFFFL);
+            }
+            out.setLength(end);
+            for (long k = 0; k < count; k++) {
+                in.seek(at);
+                in.readFully(head);
+                long size = b.getInt(12) & 0xFFFFFFFFL;
+                int length = (int) (16 + CONTROL + size);
+                if (have.add(b.getLong(0))) {
+                    byte[] entry = new byte[length];
+                    in.seek(at);
+                    in.readFully(entry);
+                    out.seek(end);
+                    out.write(entry);
+                    end += length;
+                    added++;
+                    total++;
+                }
+                at += length;
+            }
+            ByteBuffer c = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0, (int) total);
+            out.seek(8);
+            out.write(c.array());
+        }
+        return added;
+    }
+
+    // The picked file: a .pack, or a zip with one and maybe the caches
     static String install(ContentResolver cr, Uri uri, File data) throws IOException {
         File temp = new File(data, NAME + ".import");
+        int caches = 0;
+        boolean havePack = false;
         try (InputStream raw = cr.openInputStream(uri)) {
             if (raw == null) throw new IOException("can't open the file");
             InputStream in = new BufferedInputStream(raw);
@@ -93,29 +179,77 @@ final class ShaderPack {
             if (n == 4 && magic[0] == 'P' && magic[1] == 'K') {
                 ZipInputStream zip = new ZipInputStream(in);
                 ZipEntry e;
-                while ((e = zip.getNextEntry()) != null && (e.isDirectory() || !e.getName().toLowerCase(Locale.ROOT).endsWith(".pack"))) {}
-                if (e == null) throw new IOException("no .pack file in that zip");
-                Files.copy(zip, temp.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                while ((e = zip.getNextEntry()) != null) {
+                    if (e.isDirectory()) continue;
+                    String name = new File(e.getName()).getName();
+                    if (name.toLowerCase(Locale.ROOT).endsWith(".pack")) {
+                        Files.copy(zip, temp.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                        havePack = true;
+                        continue;
+                    }
+                    for (String cache : CACHES) {
+                        if (!cache.equals(name)) continue;
+                        File part = new File(data, cache + ".import");
+                        Files.copy(zip, part.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                        Files.move(part.toPath(), new File(data, cache).toPath(), StandardCopyOption.REPLACE_EXISTING);
+                        caches++;
+                    }
+                }
             } else {
                 Files.copy(in, temp.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                havePack = true;
             }
         }
-        Info info = read(temp);
-        if (info == null) {
-            temp.delete();
-            throw new IOException("not a shader pack (make one with tools/rise_shader_pack.py)");
+        String out = "";
+        if (havePack) {
+            Info info = read(temp);
+            if (info == null) {
+                temp.delete();
+                if (caches == 0) throw new IOException("not a shader pack (make one with tools/rise_shader_pack.py, or Make it from the game files)");
+            } else {
+                int added = merge(temp, new File(data, NAME));
+                temp.delete();
+                if (added > 0) new File(data, DONE).delete();  // (the warm-up looks at the pack again)
+                out = String.format(Locale.ROOT, "%d new shaders in the pack", added);
+            }
         }
-        if (info.warm == 0) {
-            temp.delete();
-            throw new IOException("that pack has no compute shaders to warm up");
+        if (caches > 0) out += (out.isEmpty() ? "" : ", ") + caches + " caches replaced";
+        if (out.isEmpty()) throw new IOException("nothing for the shader pack in that zip");
+        return out + ". Used from the next start.";
+    }
+
+    // The pack and the caches, as one zip
+    static String export(ContentResolver cr, Uri uri, File data) throws IOException {
+        int files = 0;
+        long bytes = 0;
+        try (OutputStream raw = cr.openOutputStream(uri)) {
+            if (raw == null) throw new IOException("can't write there");
+            ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(raw));
+            String[] names = new String[CACHES.length + 1];
+            names[0] = NAME;
+            System.arraycopy(CACHES, 0, names, 1, CACHES.length);
+            byte[] buf = new byte[1 << 16];
+            for (String name : names) {
+                File f = new File(data, name);
+                if (!f.isFile()) continue;
+                zip.putNextEntry(new ZipEntry(name));
+                try (InputStream in = new FileInputStream(f)) {
+                    for (int n; (n = in.read(buf)) > 0; ) zip.write(buf, 0, n);
+                }
+                zip.closeEntry();
+                files++;
+                bytes += f.length();
+            }
+            zip.finish();
+            zip.flush();
         }
-        Files.move(temp.toPath(), new File(data, NAME).toPath(), StandardCopyOption.REPLACE_EXISTING);
-        new File(data, DONE).delete();
-        return describe(info) + ". The warm-up starts a minute after the next start.";
+        if (files == 0) throw new IOException("nothing to export yet: play a little first");
+        return String.format(Locale.ROOT, "%d files exported (%.1f MB)", files, bytes / 1048576.0);
     }
 
     static boolean remove(File data) {
         new File(data, DONE).delete();
-        return new File(data, NAME).delete();
+        boolean game = new File(data, GAME).delete();
+        return new File(data, NAME).delete() || game;
     }
 }

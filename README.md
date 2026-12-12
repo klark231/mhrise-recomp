@@ -154,7 +154,8 @@ with adb); changing that setting in the menu moves it into the ini.
 | `lsfg/motion.*`, `shaders/fg_*.comp` | The built-in frame generator: no Lossless.dll, plain Vulkan 1.1 compute. Dense optical flow both ways (A to B and B to A) by inverse search, the method of Kroeger et al., *Fast Optical Flow using Dense Inverse Search* (ECCV 2016): a luma pyramid from a quarter of the picture down to 1/32, 8x8 patches every 4 texels refined by Lucas-Kanade against the template's own gradients, then densified per texel by how well each patch fits there. The picture between follows both flows back, uses a forward-backward check to tell covered from uncovered areas and takes those from the frame that sees them, and keeps still pixels such as the HUD unwarped; bicubic samples. Quality Preset (Settings → Frame generation, the same `lsfg_flow_50` / `lsfg_flow_100` switches as LSFG's flow): the finest flow level at 1/4 of the picture (Light, default), 1/3 (Balanced) or 1/2 (Sharp). Used when there's no DLL or Lossless's chain can't run on the GPU, or always with `fg_builtin` (Settings → Frame generation → Generator). Turned on with `lsfg`, as before. |
 | `fg_target_60`, `fg_target_90`, `fg_target_120` | Adaptive frame generation (Settings → Frame generation → Target): instead of one generated picture per real frame, as many as reach the target (up to three), placed evenly between the real ones (at 1/3 and 2/3, say), never more than the screen's refreshes between two real frames. A new multiplier has to hold for 15 real frames before it's used. With Lossless Scaling's generator each extra picture waits for the one before on the GPU; the built-in one only redoes its last pass. Applies at once. |
 | `resolution_240`, `resolution_360`, `resolution_432`, `resolution_480`, `resolution_576`, `resolution_648`, `resolution_720` | Base resolution of the 3D scene: 427x240 (the lowest, for the weakest GPUs; FSR helps the upscale), 640x360, 768x432, 854x480 (lower, for weak GPUs), 1024x576, 1152x648 or 1280x720 instead of the game's 960x540 (720p fills the whole 720p picture, with no scaling inside the game). In docked mode, the same ratios of the docked scene. Live. |
-| `aspect_4_3`, `aspect_21_9`, `aspect_16_10`, `aspect_stretch` | Aspect ratio, like Eden's: the picture in the largest rectangle of that shape on the screen, centred, black around it. None of them: 16:9, the game's own (black bars at the sides on a long phone). `aspect_stretch` fills the screen. Display → Aspect ratio. Live. |
+| `aspect_4_3`, `aspect_21_9`, `aspect_16_10`, `aspect_stretch` | Aspect ratio: the picture in the largest rectangle of that shape on the screen, centred, black around it; `aspect_stretch` fills the screen. None of them: 16:9, the game's own (black bars at the sides on a long phone). With Render at the chosen shape on (the default) the game renders at that shape itself from its next start, with more of the world at the sides and the HUD at its own shape; off, its 16:9 picture is stretched to it. Display → Aspect ratio. |
+| `no_native_aspect` | Display → Render at the chosen shape → Off: the aspect ratio changes nothing in the game (no wider window, camera or HUD changes) and only stretches or boxes its 16:9 picture, HUD included. Read at start-up. |
 | `dock_mode` | Docked mode: the game believes it's on the dock (1080p TV picture, about twice the pixels, and the controls as player 1's Pro Controller). For strong GPUs. Read at start-up. |
 | `no_dynamic_resolution`, `dynres_wide` | Settings → Resolution → Dynamic resolution. Standard (neither): when the GPU can't finish a frame in time the scene goes down in steps to 73 % of the base resolution, starting at full. Wide (`dynres_wide`): nine steps down to 50 %, starting at the lowest after every load and climbing while the GPU keeps up, for weak phones that sit at the floor of the standard range (from a fork by Yamiel78). Off (`no_dynamic_resolution`): always the base. Live. |
 | `no_fsr` | Plain linear scaling to the screen instead of FSR 1. Live. |
@@ -220,6 +221,8 @@ with adb); changing that setting in the menu moves it into the ini.
 | `no_direct_mirrors` | A mirror the game rewrites whole frame after frame (MH Rise's 4 MB rings of per-frame data: two in the village at first, about eight after a quest) normally becomes direct after 8 such frames: three copies in memory the CPU writes and the GPU reads, used in turn, so a change is a memcpy into the one no submit in flight reads, with no staging, GPU copy or barriers. This keeps them as ordinary mirrors. Live (for mirrors made from then on). |
 | `no_mirrors_at_start` | The mirrors (GPU copies of game buffers the shaders read) that were used in the last frame are no longer checked and uploaded together at the start of each submit, but by the first draw that reads each one, as before. That closed the render pass open at that moment and put two full barriers around each upload: after a quest, with about ten 4 MB buffers rewritten every frame, the depth pre-pass was split five times. Live. |
 | `perf_stats` | The profile lines ("perfil …": where the port's CPU time goes) every 10 seconds, without the rest of `verbose_log`. Debug → Performance stats. Live. Also, when it's on at start-up, an `[os] threads` line every 10 seconds: the ten busiest threads with their CPU (ms per second), how often each yields and how much of its time goes to yielding in a tight loop, to see whether the game spins a core while it waits. |
+| `spin_gate` | On by default; `spin_gate = 0` turns it off. The game's short busy-wait loops (a flag polled in a tight loop, which is free on the Switch but keeps a phone core at full clock) are found at load, and a wait that lasts over 2 ms sleeps up to 0.2 ms between polls. Short waits are never touched. The log says how many loops were gated (`[spin]`), and, with `perf_stats`, the `[os] threads` line shows whether a core still spins. Needs a restart. |
+| `no_present_grid` | Turns off the present grid, on by default. When the game's frame period is a whole number of screen refreshes (30 fps on a 60 Hz screen, 60 fps on 120 Hz), each frame is given a desired present time on the screen's refresh grid, corrected by the times the screen really showed them, so frames stay an even 2 refreshes apart instead of 1 and 2 now and then. The window also gets the game's frame rate, so the system may run the panel at it. Other rates (45 fps on 60 Hz) go out as before. The log has `present grid:` lines. Needs a restart. |
 | `no_return_mali` | On Mali GPUs (ARM's driver and PanVK), the impossible branch Eden leaves after a switch is written as a plain return instead of an "unreachable", as on Qualcomm's driver, so the compiler can't make assumptions from it in the skinning shaders. This puts the "unreachable" back. Read at start-up. |
 | `pack_half_fix`, `no_pack_half_fix` | On ARM's older Mali drivers (the ones without draw-indirect-count, like a Mali-G57's or G68's), a vertex shader's float-to-half conversions (packHalf2x16, and F2F.F16.F32) are built from integer operations: that driver's compiler failed on it ("LLVM ERROR: Cannot select" in the log) and closed the game mid-hunt. Newer Mali drivers keep the single instruction. `pack_half_fix` forces it on any Mali, `no_pack_half_fix` turns it off. Read at start-up. |
 | (no switch) | 24-bit depth on GPUs without it (AMD-based ones such as Samsung's Xclipse have no DEPTH24_STENCIL8): the image is made as 32-bit float depth instead. Without that, every pass with the game's main depth buffer failed to start and its draws were skipped. |
@@ -232,6 +235,23 @@ with adb); changing that setting in the menu moves it into the ini.
 | `verbose_log` | Verbose log (line by line) plus a watchdog that prints the game's stack if it hangs. Slower: for debugging. |
 
 ## Multiplayer (Local Play over the internet)
+
+### Local Play with a Switch
+
+Enable **Multiplayer → Switch LAN (ldn_mitm)** and restart the Android app. Put the phone and a Switch
+running [ldn_mitm](https://github.com/spacemeowx2/ldn_mitm) on the same LAN using the same game region and
+update version. Choose **Local Play** in the game to create or search for a hub. This mode uses UDP/TCP
+port 11452 for discovery and joining, then sends game traffic over the LAN. Turning the setting off and
+restarting brings back Recomp hub matchmaking.
+
+Enable **Multiplayer / LAN diagnostics** and restart the app when investigating connectivity problems. The
+optional diagnostic log records timestamped Wi-Fi changes, room transitions, socket errors and traffic counters
+in `lan-diagnostics.log` in the data folder. It is disabled by default and rotates at 512 KiB.
+
+The LAN implementation uses the ldn_mitm protocol and was informed by the LAN HLE in
+[nx2Arm / nx2androidX](https://github.com/zFitness/nx2androidX) (GPL-3.0-or-later).
+
+### Recomp multiplayer
 
 The game's **Local Play** works over the internet through hub servers (`meoli.viewdns.net` by default, port 39510; the
 MHGU hub servers aren't used, at their owners' request). Create a hub
@@ -369,10 +389,23 @@ for blood splashes turning into big patches and some collision particles drawn h
 with it. From their later work (to 2026-11-30): Lua hooks on methods that share one entry with a plain return, the
 touch controls refresh rate setting, the app declared as a game to Android, the fix for draws skipped while their
 shader translates (taken here for the passes not drawn every frame, so the common case stays smooth), and the reuse of
-mixed vertex copies behind their Narwa and Buddy Plaza fix (here for this renderer's vertex gathering).
+mixed vertex copies behind their Narwa and Buddy Plaza fix (here for this renderer's vertex gathering). From 2026-12-01 to
+12-07: rounded numbers, 0 and 1 for booleans and `#` on arrays in Lua, Reload Lua mods in the settings, and the
+loading screen, dialogs, map art and intro overlays fitted to a wider game window.
 
 The picture filters (`shaders/filters.comp`) are the port's own; their sharpening is AMD FidelityFX CAS's
 contrast-adaptive filter (MIT).
+
+Local Play with a Switch (Multiplayer → Switch LAN) is [zxw0208](https://github.com/zxw0208)'s work (pull request
+#138: `ldn_lan.cpp`, the Switch LAN paths in `ldn.cpp`, `socket.cpp` and `nifm.cpp`, and the LAN diagnostics). It
+speaks the LAN protocol of spacemeowx2's [ldn_mitm](https://github.com/spacemeowx2/ldn_mitm) (GPL-2.0), the sysmodule
+the Switch runs, and was informed by the LAN HLE in [nx2androidX](https://github.com/zFitness/nx2androidX)
+(GPL-3.0-or-later).
+
+PC prefabs in PC mods are handled the way [MHR Port Tool](https://github.com/klark231/mhr-port-tool) handles them
+(the Android rebuild of Silver KA's MHR Port Tool): dropped, with a model in a folder of its own moved to the standard
+folder its prefab names. The shader pack made on the phone and the shaders kept as the game uses them come from this
+author's GOD EATER 3 port.
 
 Custom quests use the file format of Fexty's [Quest Loader](https://github.com/Fexty12573/RiseQuestLoader) and load
 the way it loads them (written again here on the Lua runtime, not its code).

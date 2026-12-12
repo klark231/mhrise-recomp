@@ -30,7 +30,8 @@ struct Module {
     // Justo antes de base (a menos de ±128 MB de todo el text): código propio al que saltan las instrucciones
     // reescritas al cargar (tls.cpp).
     uint8_t* patch_area = nullptr;
-    static constexpr size_t kPatchAreaSize = 1 << 20;
+    static constexpr size_t kSpinAreaSize = 64 << 10;  // the gates of the busy-wait loops (spin.cpp), before the probes
+    static constexpr size_t kPatchAreaSize = (1 << 20) + kSpinAreaSize;
     static constexpr size_t kProbeAreaSize = 64 << 10;  // el final del área: sondas de depuración (probe.cpp)
     uint32_t seg_off[3] = {}, seg_size[3] = {};
     uint32_t bss_size = 0;

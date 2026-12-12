@@ -72,6 +72,7 @@ constexpr uint32_t kKeyVersion = 5;
 // <datos>/spirv.bin: se empieza a leer con el primer programa del juego, bastante antes de su primer draw.
 // <datos>/no_spirv_cache al arrancar: sin fichero (y, en vivo, sin buscar ni guardar: se traduce todo como antes).
 void start_warmup();  // (the shader warm-up, below)
+void record_shader(const nvn::ProgramStage& stage, size_t bound, uint64_t print);  // (the shader pack, below)
 
 void open_spirv_cache() {
     static std::once_flag once;
@@ -322,6 +323,7 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     h.u32(o.subgroup_operations);
     h.u32(o.broken_subgroup_shuffle);
     h.u32(o.broken_unreachable);
+    if (o.precise_trig || o.finite_colors) h.u32(0x7716u | (o.precise_trig ? 1u : 0u) << 16 | (o.finite_colors ? 1u : 0u) << 17);
     if (o.broken_pack_half) h.u32(0x48414C34);  // (only where it's on; 4: integer packing, F2F.F16.F32 and the point size)
     if (o.demote_reorder) h.u32(0x44454D4F);  // (only where it's on: other GPUs keep their keys)
     if (o.warp_barriers) h.u32(0x57415250);  // (only where it's on: other GPUs keep their keys)
@@ -417,6 +419,9 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         std::lock_guard lock(g_prints_mutex);
         g_prints.insert(print);
     }
+    // Into the shader pack the first time (the game's own memory only: not the warm-up's copies, nor the background
+    // threads', whose shader the executor already looked up here first)
+    if (!t_prefetch && !t_warm) record_shader(out, bound, print);
     if (out.constants && (!compute || c1_allowed(print))) {
         options.constants = reinterpret_cast<const uint8_t*>(out.constants);
         options.constants_size = out.constants_size;
@@ -475,6 +480,19 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         // <datos>/no_return_mali: el OpUnreachable de siempre en ellas.
         options.broken_unreachable = (c->props.vendorID == 0x5143 && !NVN_FLAG("no_return_qualcomm")) ||
                                      (c->props.vendorID == 0x13B5 && !NVN_FLAG("no_return_mali"));
+        // Mali (ARM's driver; not PanVK): sin/cos of big angles taken to [-pi, pi] first, and pixel colours kept finite
+        // (nvnshader::Options::precise_trig / finite_colors, from the GOD EATER 3 port: its floors and lights glowing
+        // after some minutes or a few missions on MediaTek). <data>/no_mali_trig, <data>/no_mali_finite at translation:
+        // as before; <data>/precise_trig, <data>/finite_colors on any GPU. In the cache key: a new set of translations.
+        const bool arm = c->props.vendorID == 0x13B5 && !panvk;
+        options.precise_trig = (arm || NVN_FLAG("precise_trig")) && !NVN_FLAG("no_mali_trig");
+        options.finite_colors = (arm || NVN_FLAG("finite_colors")) && !NVN_FLAG("no_mali_finite");
+        static bool trig_logged = false;
+        if (!trig_logged && (options.precise_trig || options.finite_colors)) {
+            trig_logged = true;
+            NVN_LOG("Mali: sin/cos with their angles brought into range%s, pixel colours kept finite%s\n",
+                    options.precise_trig ? "" : " (off)", options.finite_colors ? "" : " (off)");
+        }
         // ARM's older drivers (no draw-indirect-count, as for short subgroups): packHalf2x16 in vertex stages from integer
         // operations, and plain f32-to-f16 conversions through them. A Mali-G68's and a G57's (Vulkan 1.1.177) aborted
         // the game compiling either; the G615's newer driver compiles it fine
@@ -946,41 +964,199 @@ void prefetch(uint64_t code, const void* control) {
     g_prefetch_cv.notify_one();
 }
 
-// --- Shader warm-up ---
+// --- Shader pack and warm-up ---
 // The compute shaders the game first uses in the middle of a hunt stopped it for seconds there: spirv-opt (1.1-1.3 s for
-// each of two skinning computes of 62 KB) and their pipelines, 3.9 s in all. They are all in the game's SDF files, and
-// tools/rise_shader_pack.py collects them into <data>/rise_shaders.pack (3641 different ones, 55 MB). With that file
-// there, this thread translates them one by one into the SPIR-V cache (spirv.bin, read from the file as needed: about
-// 200 MB more of it), the biggest first, as the game would, so the first use only reads the result. The prints it has
-// done go in <data>/spirv_warm.done, so a new session carries on where the last one stopped and, once all are done,
-// does nothing.
-// One thread on the small cores, at the lowest priority, a short pause between shaders and none while the system has
-// less than 1.5 GB free (2 GB for the biggest, whose spirv-opt takes hundreds of MB). Computes under 8 KB (30 ms each)
-// are left out; <data>/warmup_all takes them too. <data>/no_shader_warmup (live) pauses it.
+// each of two skinning computes of 62 KB) and their pipelines, 3.9 s in all; and a graphics shader not translated yet
+// shows a few frames late (it's translated in the background) or, without that, stops the frame. Two packs, both in the
+// "RSPK" format (version 1, the count, then per shader its print (8 bytes), stage (4: 5 is compute), code size (4), the
+// 0x880-byte control section and the code):
+//  - <data>/rise_shaders.pack: every shader the game uses goes in it the first time this runtime sees it (record_shader,
+//    from GOD EATER 3's port), so a new build (whose translator starts spirv.bin over) or another phone given it
+//    (Settings → Memory and shaders → Export) doesn't stutter on them again. A pack made by tools/rise_shader_pack.py or
+//    imported in the settings is merged into it.
+//  - <data>/rise_shaders_game.pack: every shader in the game's files (and the DLC's), made by the app on the phone
+//    (ShaderPackBuilder: the SDF files in the paks). Read after the first one, never written here.
+// A warm-up translates what's in them into the SPIR-V cache in the background, so the first use only reads it: every
+// compute shader from 8 KB (the ones that stop a hunt; <data>/warmup_all: all of them, and every graphics shader of the
+// game's pack too), the biggest first, then the graphics shaders this player has seen (the first pack). The prints done
+// go in <data>/spirv_warm.done (started over with an empty cache), so a new session carries on where the last stopped.
+// Settings → Memory and shaders → Shader preparation:
+//  - Background (default): one thread on the slow cores at the lowest priority, a minute after the start, a pause
+//    between shaders, only with 1.5 GB free (2 GB for the biggest).
+//  - Fast (<data>/shader_warmup_fast): 5 s after the start (the title screen), 2-4 threads at low priority on any core,
+//    no pauses, while there's 1 GB free (it pauses below that). Translations only, no pipelines: no GPU memory, and
+//    spirv.bin keeps only its index in RAM (spirv_cache.h).
+//  - Complete (<data>/shader_warmup_all): Fast, and every shader of both packs as <data>/warmup_all asks: nothing is
+//    left to translate in the middle of a hunt, so no draw is left out waiting for its shader.
+//  - Off (<data>/no_shader_warmup, live): paused.
+// It goes on until every shader of the list is in spirv.bin, which has no size limit (spirv_cache.h); it only stops if
+// spirv.bin can't take more (the storage short of room). <data>/no_shader_record stops the recording.
 constexpr uint32_t kPackControl = 0x880;
 constexpr uint32_t kWarmMin = 8 * 1024;
+constexpr char kPackName[] = "/rise_shaders.pack";
+constexpr char kGamePackName[] = "/rise_shaders_game.pack";
+
+std::string data_dir() {
+    const char* data = getenv("NIER_DATA");
+    return data ? data : "/sdcard/NieR";
+}
 
 struct PackShader {
     uint64_t print, offset;  // offset: its control section in the pack
     uint32_t stage, size;
+    uint32_t file = 0;  // 0 rise_shaders.pack, 1 rise_shaders_game.pack
 };
+
+// The pack's shaders (false if it isn't one this runtime reads)
+bool read_pack(FILE* pack, std::vector<PackShader>& out) {
+    char magic[4] = {};
+    uint32_t version = 0, count = 0;
+    if (fseeko(pack, 0, SEEK_SET) != 0 || fread(magic, 4, 1, pack) != 1 || memcmp(magic, "RSPK", 4) != 0 ||
+        fread(&version, 4, 1, pack) != 1 || fread(&count, 4, 1, pack) != 1 || version != 1)
+        return false;
+    uint64_t at = 12;
+    for (uint32_t k = 0; k < count; k++) {
+        PackShader s{};
+        if (fseeko(pack, static_cast<off_t>(at), SEEK_SET) != 0 || fread(&s.print, 8, 1, pack) != 1 ||
+            fread(&s.stage, 4, 1, pack) != 1 || fread(&s.size, 4, 1, pack) != 1)
+            break;
+        s.offset = at + 16;
+        at = s.offset + kPackControl + s.size;
+        out.push_back(s);
+    }
+    return true;
+}
+
+std::mutex g_pack_mutex;
+std::mutex g_pack_file_mutex;  // the file: the writer and the warm-up's read
+std::condition_variable g_pack_cv;
+std::unordered_set<uint64_t> g_pack_prints;    // what's in the pack, or on its way there
+std::deque<std::vector<uint8_t>> g_pack_queue;  // entries to append (pack_writer)
+bool g_pack_read = false, g_pack_writer = false;
+
+// Appends the queued entries, off the submitting thread. The pack's count is read each time: if the settings replaced
+// the file meanwhile (an import), its own count is the one that goes up.
+void pack_writer() {
+    pthread_setname_np(pthread_self(), "ShaderPack");
+    nvn::pin_background_thread();
+    const std::string path = data_dir() + kPackName;
+    std::unique_lock lock(g_pack_mutex);
+    for (;;) {
+        g_pack_cv.wait(lock, [] { return !g_pack_queue.empty(); });
+        std::vector<uint8_t> entry = std::move(g_pack_queue.front());
+        g_pack_queue.pop_front();
+        lock.unlock();  // (the submitting thread doesn't wait for the storage)
+        std::lock_guard file_lock(g_pack_file_mutex);
+        struct Relock {
+            std::unique_lock<std::mutex>& l;
+            ~Relock() { l.lock(); }
+        } relock{lock};
+        FILE* f = fopen(path.c_str(), "r+b");
+        uint32_t count = 0;
+        if (f) {
+            char magic[4] = {};
+            uint32_t version = 0;
+            if (fread(magic, 4, 1, f) != 1 || memcmp(magic, "RSPK", 4) != 0 || fread(&version, 4, 1, f) != 1 ||
+                version != 1 || fread(&count, 4, 1, f) != 1) {  // (not a pack: left alone)
+                fclose(f);
+                continue;
+            }
+        } else {
+            f = fopen(path.c_str(), "w+b");
+            if (!f) continue;
+            const uint32_t head[2] = {1, 0};
+            fwrite("RSPK", 4, 1, f);
+            fwrite(head, 8, 1, f);
+        }
+        fseeko(f, 0, SEEK_END);
+        const bool ok = fwrite(entry.data(), entry.size(), 1, f) == 1;
+        if (ok) {
+            count++;
+            fseeko(f, 8, SEEK_SET);
+            fwrite(&count, 4, 1, f);
+        }
+        fclose(f);
+        static int logged = 0;
+        uint64_t print;
+        memcpy(&print, entry.data(), 8);
+        if (ok && logged++ < 20)
+            NVN_LOG("shader pack: shader %016llx added (%zu bytes; %u in the pack)\n",
+                    static_cast<unsigned long long>(print), entry.size() - 16 - kPackControl, count);
+    }
+}
+
+void record_shader(const nvn::ProgramStage& stage, size_t bound, uint64_t print) {
+    if (!print || !stage.control || NVN_FLAG("no_shader_record")) return;
+    std::lock_guard lock(g_pack_mutex);
+    if (!g_pack_read) {
+        g_pack_read = true;
+        std::lock_guard file_lock(g_pack_file_mutex);
+        if (FILE* f = fopen((data_dir() + kPackName).c_str(), "rb")) {
+            std::vector<PackShader> in;
+            if (read_pack(f, in))
+                for (const PackShader& p : in) g_pack_prints.insert(p.print);
+            fclose(f);
+        }
+    }
+    if (!g_pack_prints.insert(print).second) return;
+    // The code and its constants: up to the end of both (+0x700 where its constants begin, +0x704 where they end)
+    const auto* control = static_cast<const uint8_t*>(stage.control);
+    uint32_t begin = 0, end = 0;
+    memcpy(&begin, control + 0x700, 4);
+    memcpy(&end, control + 0x704, 4);
+    const size_t size = std::min<size_t>(std::max(begin, end), bound);
+    if (!size || size > 0x110000) return;
+    uint32_t kind = 5;  // the stage, as the control section says it (0 vertex, 1 pixel, 2/3 tessellation, 4 geometry, 5 compute)
+    memcpy(&kind, control + 0x714, 4);
+    if (kind > 5) return;
+    std::vector<uint8_t> entry(16 + kPackControl + size, 0);
+    const uint32_t size32 = static_cast<uint32_t>(size);
+    memcpy(entry.data(), &print, 8);
+    memcpy(entry.data() + 8, &kind, 4);
+    memcpy(entry.data() + 12, &size32, 4);
+    safe_copy(entry.data() + 16, control, kPackControl);
+    if (safe_copy(entry.data() + 16 + kPackControl, reinterpret_cast<const void*>(stage.code), size) != size) return;
+    g_pack_queue.push_back(std::move(entry));
+    if (!g_pack_writer) {
+        g_pack_writer = true;
+        std::thread(pack_writer).detach();  // lives as long as the process
+    }
+    g_pack_cv.notify_one();
+}
 
 void warmup_loop(std::string dir) {
     pthread_setname_np(pthread_self(), "ShaderWarmup");
+    const bool complete = NVN_FLAG("shader_warmup_all");  // Settings → Shader preparation → Complete: fast, and every shader
+    const bool fast = complete || NVN_FLAG("shader_warmup_fast");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
     nvn::pin_background_thread();
     t_prefetch = true;  // (failures are not counted or dumped)
-    t_warm = true;
-    std::this_thread::sleep_for(std::chrono::seconds(60));  // after the start, which loads plenty of its own
-    FILE* pack = fopen((dir + "/rise_shaders.pack").c_str(), "rb");
-    if (!pack) return;
-    char magic[4] = {};
-    uint32_t version = 0, count = 0;
-    if (fread(magic, 4, 1, pack) != 1 || memcmp(magic, "RSPK", 4) != 0 || fread(&version, 4, 1, pack) != 1 ||
-        fread(&count, 4, 1, pack) != 1 || version != 1) {
-        NVN_LOG("shader warm-up: rise_shaders.pack isn't a pack this runtime reads\n");
-        fclose(pack);
-        return;
+    t_warm = true;      // (nor logged one by one, nor recorded)
+    std::this_thread::sleep_for(std::chrono::seconds(fast ? 5 : 60));  // after the start, which loads plenty of its own
+    // The player's pack first, then the game's whole one; each shader once
+    const std::string paths[2] = {dir + kPackName, dir + kGamePackName};
+    std::vector<PackShader> all;
+    {
+        std::unordered_set<uint64_t> seen;
+        for (uint32_t file = 0; file < 2; file++) {
+            std::vector<PackShader> part;
+            std::unique_lock lock(g_pack_file_mutex, std::defer_lock);  // (the writer appends to the first one)
+            if (file == 0) lock.lock();
+            FILE* pack = fopen(paths[file].c_str(), "rb");
+            if (!pack) continue;
+            const bool ok = read_pack(pack, part);
+            fclose(pack);
+            if (!ok) {
+                NVN_LOG("shader warm-up: %s isn't a pack this runtime reads\n", paths[file].c_str());
+                continue;
+            }
+            for (PackShader& p : part)
+                if (seen.insert(p.print).second) {
+                    p.file = file;
+                    all.push_back(p);
+                }
+        }
+        if (all.empty()) return;
     }
     // What earlier sessions did. An empty cache (first time, or another translator emptied it) starts the list over.
     const std::string done_path = dir + "/spirv_warm.done";
@@ -993,65 +1169,101 @@ void warmup_loop(std::string dir) {
         while (fread(&p, 8, 1, f) == 1) done.insert(p);
         fclose(f);
     }
-    const bool all = NVN_FLAG("warmup_all");
+    const bool everything = complete || NVN_FLAG("warmup_all");
     std::vector<PackShader> todo;
-    uint64_t at = 12;
-    for (uint32_t k = 0; k < count; k++) {
-        PackShader s{};
-        if (fseeko(pack, static_cast<off_t>(at), SEEK_SET) != 0 || fread(&s.print, 8, 1, pack) != 1 ||
-            fread(&s.stage, 4, 1, pack) != 1 || fread(&s.size, 4, 1, pack) != 1)
-            break;
-        s.offset = at + 16;
-        at = s.offset + kPackControl + s.size;
-        if (s.stage == 5 && (all || s.size >= kWarmMin) && !done.count(s.print)) todo.push_back(s);
+    for (const PackShader& s : all) {
+        if (done.count(s.print)) continue;
+        const bool wanted = s.stage == 5 ? (everything || s.size >= kWarmMin) : (everything || s.file == 0);
+        if (wanted) todo.push_back(s);
     }
-    if (todo.empty()) {
-        fclose(pack);
-        return;
-    }
-    std::sort(todo.begin(), todo.end(), [](const PackShader& a, const PackShader& b) { return a.size > b.size; });
-    NVN_LOG("shader warm-up: %zu compute shaders to build from rise_shaders.pack (%zu done before)\n", todo.size(),
-            done.size());
+    if (todo.empty()) return;
+    // The computes first (the costly ones, spirv-opt), the biggest first; then the graphics stages in the pack's order
+    // (the order the game first used them in)
+    std::stable_sort(todo.begin(), todo.end(), [](const PackShader& a, const PackShader& b) {
+        if ((a.stage == 5) != (b.stage == 5)) return a.stage == 5;
+        return a.stage == 5 && a.size > b.size;
+    });
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned threads = fast ? std::clamp(cores / 2, 2u, 4u) : 1u;
+    NVN_LOG("shader warm-up (%s, %u thread%s): %zu shaders to build from the shader packs (%zu done before)\n",
+            fast ? "fast" : "background", threads, threads == 1 ? "" : "s", todo.size(), done.size());
     FILE* done_file = fopen(done_path.c_str(), "ab");
     const auto start = std::chrono::steady_clock::now();
-    size_t built = 0, failed = 0;
-    std::vector<uint8_t> control(kPackControl), code;
-    for (size_t k = 0; k < todo.size(); k++) {
-        const PackShader& s = todo[k];
-        while (NVN_FLAG("no_shader_warmup") || available_mb() < (s.size > 128 * 1024 ? 2048 : 1536))
-            std::this_thread::sleep_for(std::chrono::seconds(5));
-        code.assign(s.size + 0x1000, 0);  // (and the 4 KB past the end a snapshot of the game's memory has)
-        if (fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) != 0 || fread(control.data(), kPackControl, 1, pack) != 1 ||
-            (s.size && fread(code.data(), s.size, 1, pack) != 1))
-            break;
-        nvn::ProgramStage stage;
-        stage.code = reinterpret_cast<uint64_t>(code.data());
-        stage.control = control.data();
-        set_stage_constants(stage);
-        const bool ok = translate_stage(stage, ~0ull, 0, code.size()) && stage.print == s.print;
-        const VkDevice device = nvn::vk()->device;
-        if (stage.module) vkDestroyShaderModule(device, stage.module, nullptr);
-        if (stage.stripped_module) vkDestroyShaderModule(device, stage.stripped_module, nullptr);
-        (ok ? built : failed)++;
-        if (done_file) {
-            fwrite(&s.print, 8, 1, done_file);
-            fflush(done_file);
+    std::atomic<size_t> next{0}, finished{0}, failed{0};
+    std::atomic<bool> stop{false};
+    std::mutex done_mutex;
+    auto work = [&](unsigned index) {
+        if (index) {
+            pthread_setname_np(pthread_self(), "ShaderWarmup");
+            t_prefetch = true;
+            t_warm = true;
         }
-        if ((k + 1) % 100 == 0 || k + 1 == todo.size())
-            NVN_LOG("shader warm-up: %zu/%zu (%zu failed), %.0f s, spirv.bin %llu MB\n", k + 1, todo.size(), failed,
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
-                    static_cast<unsigned long long>(nvn::spirv_cache::global().stats().file_bytes >> 20));
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+        // Fast: low priority but not the lowest, and any core; background: the lowest, on the slow cores (set above)
+        if (fast) setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+        else if (index) nvn::pin_background_thread();
+        FILE* packs[2] = {fopen(paths[0].c_str(), "rb"), fopen(paths[1].c_str(), "rb")};
+        std::vector<uint8_t> control(kPackControl), code;
+        for (;;) {
+            const size_t k = next.fetch_add(1);
+            if (k >= todo.size() || stop.load()) break;
+            const PackShader& s = todo[k];
+            const long need = fast ? 1024 : (s.size > 128 * 1024 ? 2048 : 1536);
+            while (NVN_FLAG("no_shader_warmup") || available_mb() < need)
+                std::this_thread::sleep_for(std::chrono::seconds(fast ? 2 : 5));
+            if (const auto stats = nvn::spirv_cache::global().stats(); stats.full) {
+                if (!stop.exchange(true))
+                    NVN_LOG("shader warm-up: spirv.bin can't take more at %llu MB (storage short of room), stopped "
+                            "(%zu of %zu built)\n",
+                            static_cast<unsigned long long>(stats.file_bytes >> 20), finished.load(), todo.size());
+                break;
+            }
+            code.assign(s.size + 0x1000, 0);  // (and the 4 KB past the end a snapshot of the game's memory has)
+            FILE* pack = packs[s.file];
+            if (!pack || fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) != 0 ||
+                fread(control.data(), kPackControl, 1, pack) != 1 || (s.size && fread(code.data(), s.size, 1, pack) != 1))
+            {  // (a file changed under it: that shader is left for another time)
+                failed++;
+                finished.fetch_add(1);
+                continue;
+            }
+            nvn::ProgramStage stage;
+            stage.code = reinterpret_cast<uint64_t>(code.data());
+            stage.control = control.data();
+            set_stage_constants(stage);
+            const bool ok = translate_stage(stage, ~0ull, 0, code.size()) && stage.print == s.print;
+            if (const nvn::VkContext* c = nvn::vk()) {
+                if (stage.module) vkDestroyShaderModule(c->device, stage.module, nullptr);
+                if (stage.stripped_module) vkDestroyShaderModule(c->device, stage.stripped_module, nullptr);
+            }
+            if (!ok) failed++;
+            const size_t n = finished.fetch_add(1) + 1;
+            {
+                std::lock_guard lock(done_mutex);
+                if (done_file) {
+                    fwrite(&s.print, 8, 1, done_file);
+                    fflush(done_file);
+                }
+            }
+            if (n % 200 == 0 || n == todo.size())
+                NVN_LOG("shader warm-up: %zu/%zu (%zu failed), %.0f s, spirv.bin %llu MB\n", n, todo.size(), failed.load(),
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+                        static_cast<unsigned long long>(nvn::spirv_cache::global().stats().file_bytes >> 20));
+            if (!fast) std::this_thread::sleep_for(std::chrono::milliseconds(s.stage == 5 ? 50 : 10));
+        }
+        for (FILE* f : packs)
+            if (f) fclose(f);
+    };
+    std::vector<std::thread> helpers;
+    for (unsigned i = 1; i < threads; i++) helpers.emplace_back(work, i);
+    work(0);
+    for (std::thread& t : helpers) t.join();
     if (done_file) fclose(done_file);
-    fclose(pack);
 }
 
 void start_warmup() {
     if (NVN_FLAG("no_spirv_cache")) return;
-    const char* data = getenv("NIER_DATA");
-    const std::string dir = data ? data : "/sdcard/NieR";
-    if (access((dir + "/rise_shaders.pack").c_str(), R_OK) != 0) return;
+    const std::string dir = data_dir();
+    if (access((dir + kPackName).c_str(), R_OK) != 0 && access((dir + kGamePackName).c_str(), R_OK) != 0) return;
     std::thread(warmup_loop, dir).detach();  // lives as long as the process
 }
 
