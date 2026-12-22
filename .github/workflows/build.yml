@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, lean, test-hud]
+    branches: [main, lean, test-hud, old-prof]
   pull_request:
   workflow_dispatch:
 
