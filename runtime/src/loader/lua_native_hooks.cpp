@@ -483,6 +483,10 @@ void index_entries(uintptr_t encoded_base) {
   destinations.swap(targets);
   entries.swap(ordered);
 }
+bool has_receiver(uint32_t method) {
+  auto owner = read<uint32_t>(db->methods, 12ull * method) & id_mask;
+  return !(read<uint16_t>(db->method_impl(method), 4) & 0x10) && !derives(owner, db->find("System.ValueType"));
+}
 void describe_site(Site &site, uint32_t method, const Layout &layout,
                    uintptr_t address) {
   site.stack_bytes = layout.stack_bytes;
@@ -495,7 +499,7 @@ void describe_site(Site &site, uint32_t method, const Layout &layout,
   bool wrapper = address != module->addr(module->seg_off[0] + dest);
   auto offset = read<int32_t>(db->methods, 12ull * method + 8);
   std::unordered_map<uint32_t, Layout> owners;
-  bool distinguishable = true, compatible = true;
+  bool distinguishable = has_receiver(method), compatible = true, others = false;
   for (auto it = begin; it != end; ++it) {
     auto k = it->second;
     auto row = 12ull * k;
@@ -504,17 +508,19 @@ void describe_site(Site &site, uint32_t method, const Layout &layout,
     auto candidate = k == method ? layout : describe(k);
     if (candidate.stack_bytes != layout.stack_bytes)
       throw std::runtime_error("Shared entry has different stack argument sizes");
-    auto owner = read<uint32_t>(db->methods, row) & id_mask;
-    bool instance = !(read<uint16_t>(db->method_impl(k), 4) & 0x10);
-    distinguishable &= instance && !derives(owner, db->find("System.ValueType"));
     compatible &= layout == candidate;
+    if (distinguishable && !has_receiver(k)) {
+      others = true;
+      continue;
+    }
+    auto owner = read<uint32_t>(db->methods, row) & id_mask;
     auto [where, fresh] = owners.emplace(owner, candidate);
     if (!fresh && !(where->second == candidate))
       throw std::runtime_error("Same receiver has incompatible signatures at shared entry");
   }
   if (!distinguishable && !compatible)
     throw std::runtime_error("Shared entry has no receiver to distinguish incompatible signatures");
-  if (distinguishable && owners.size() > 1) {
+  if (distinguishable && (others || owners.size() > 1)) {
     for (auto &[owner, candidate] : owners)
       site.owners.push_back(owner);
     std::sort(site.owners.begin(), site.owners.end());

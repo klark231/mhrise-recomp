@@ -31,6 +31,9 @@ bool watchable(uintptr_t address, size_t size);
 // address, para copiarlas justo después.
 void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs);
 
+// Runs read(arg) over game memory that may have been unmapped since it was listed: false if it faulted.
+bool try_read(void (*read)(void*), void* arg);
+
 // Perfil: escrituras vigiladas que saltaron, tramos cerrados (llamadas a mprotect) y el tiempo en ellas.
 uint64_t faults();
 uint64_t protects();

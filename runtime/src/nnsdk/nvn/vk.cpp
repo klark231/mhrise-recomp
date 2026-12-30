@@ -1,6 +1,9 @@
 #include "nnsdk/nvn/vk.h"
 
 #include <unistd.h>
+#ifndef __ANDROID__
+#include <SDL3/SDL_vulkan.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -123,7 +126,13 @@ bool create(VkContext& c, bool system_driver) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "MH Rise port";
     app.apiVersion = VK_API_VERSION_1_1;
+#ifdef __ANDROID__
     std::vector<const char*> instance_ext = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+#else
+    Uint32 surface_count = 0;
+    const char* const* surface_ext = SDL_Vulkan_GetInstanceExtensions(&surface_count);
+    std::vector<const char*> instance_ext(surface_ext, surface_ext + surface_count);
+#endif
     uint32_t available_count = 0;
     vkEnumerateInstanceExtensionProperties(nullptr, &available_count, nullptr);
     std::vector<VkExtensionProperties> available(available_count);

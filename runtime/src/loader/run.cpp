@@ -85,6 +85,7 @@ void* game_thread(void*) {
 
 }  // namespace
 
+#ifdef __ANDROID__
 // libunwind (el de nuestra libc++abi, la que lanza y captura por el juego) busca las tablas de cada pc con
 // dl_iterate_phdr. main no es un ELF cargado por bionic: se le añade a la lista con su text y su .eh_frame_hdr
 // (la tabla de búsqueda binaria de sus ~360k FDE), o una excepción del juego no cruzaría sus propios frames.
@@ -109,8 +110,24 @@ extern "C" __attribute__((visibility("hidden"))) int dl_iterate_phdr(int (*cb)(d
     info.dlpi_phnum = 2;
     return cb(&info, sizeof info, data);
 }
+#else
+// libgcc's unwinder asks glibc for each pc's tables. main isn't an ELF that ld.so loaded: this one, exported by the
+// executable, comes before glibc's.
+extern "C" __attribute__((visibility("default"))) int _dl_find_object(void* pc, dl_find_object* result) noexcept {
+    if (!g_main.eh_frame_hdr || !g_main.contains(reinterpret_cast<uint64_t>(pc))) {
+        static const auto real = reinterpret_cast<decltype(&_dl_find_object)>(dlsym(RTLD_NEXT, "_dl_find_object"));
+        return real(pc, result);
+    }
+    *result = {};
+    result->dlfo_map_start = g_main.base;
+    result->dlfo_map_end = g_main.base + g_main.size;
+    result->dlfo_eh_frame = g_main.base + g_main.eh_frame_hdr;
+    return 0;
+}
+#endif
 
 #ifdef MHRISE_LUA_DEBUG
+#include "loader/mod_ui.h"
 #include "loader/tdb_lua.h"
 #include "nnsdk/ini.h"
 #include <filesystem>
@@ -162,6 +179,10 @@ int nier_run(const RunConfig& cfg) {
     host.window_state = cfg.window_state;
     host.text_input = cfg.text_input;
     host.ask_text = cfg.ask_text;
+#if defined(MHRISE_LUA_DEBUG) && !defined(__ANDROID__)
+    host.overlay_pending = mod_lua::overlay_pending;
+    host.draw_overlay = mod_lua::draw_overlay;
+#endif
     host.main_base = g_main.base;
     host.main_size = g_main.size;
     host.main_text_size = (size_t{g_main.seg_off[0]} + g_main.seg_size[0] + 0xFFF) & ~size_t{0xFFF};

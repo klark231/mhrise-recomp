@@ -6,7 +6,7 @@
 #include <unistd.h>
 
 #include <atomic>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__linux__)
 #include <sys/system_properties.h>
 #endif
 
@@ -100,7 +100,7 @@ constexpr Rgba kDim{150, 150, 160, 255}, kLine{34, 34, 40, 255};
 
 // Los textos del panel, en español si el sistema está en español y en inglés si no.
 bool spanish() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__linux__)
     char value[PROP_VALUE_MAX] = "";
     if (__system_property_get("persist.sys.locale", value) <= 0) __system_property_get("ro.product.locale", value);
     return value[0] == 'e' && value[1] == 's';

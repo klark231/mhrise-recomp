@@ -12,6 +12,8 @@
 #include <lua.hpp>
 #include <mutex>
 #include <optional>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <vector>
 
 namespace rise {
@@ -69,8 +71,8 @@ void push_obj(lua_State *L, ReadFrame &f, uintptr_t obj, uint32_t expected) {
   auto *handle = static_cast<Object *>(lua_newuserdatauv(L, sizeof(Object), 0));
   *handle = {obj, id};
   if (f.persistent) {
-    reinterpret_cast<void (*)(uintptr_t)>(f.main.addr(0x6b43e80))(obj);
-    handle->release = f.main.addr(0x6b44408);
+    reinterpret_cast<void (*)(uintptr_t)>(f.main.addr(f.addresses->add_ref))(obj);
+    handle->release = f.main.addr(f.addresses->release);
   }
   luaL_setmetatable(L, object_mt);
   if (f.persistent) {
@@ -335,7 +337,7 @@ uintptr_t managed_string(lua_State *L, ReadFrame &f, int index) {
   if (utf16.size() > INT32_MAX)
     throw std::runtime_error("Managed string too long");
   using NewString = uintptr_t (*)(uintptr_t, size_t, const char16_t *, int);
-  auto str = reinterpret_cast<NewString>(f.main.addr(0x6b638b8))(
+  auto str = reinterpret_cast<NewString>(f.main.addr(f.addresses->new_string))(
       engine_context(f), utf16.size(), nullptr, 0);
   if (!str || actual_type(f.db, str) != f.db.find("System.String") ||
       *reinterpret_cast<const int32_t *>(str + 0x10) != int32_t(utf16.size()))
@@ -345,7 +347,7 @@ uintptr_t managed_string(lua_State *L, ReadFrame &f, int index) {
 }
 uintptr_t allocate_managed(ReadFrame &f, uint32_t expected, bool persistent) {
   using Allocate = uintptr_t (*)(uintptr_t, const uint8_t *, int);
-  auto instance = reinterpret_cast<Allocate>(f.main.addr(0x6b64068))(
+  auto instance = reinterpret_cast<Allocate>(f.main.addr(f.addresses->allocate))(
       engine_context(f), f.db.types.data() + 72ull * expected, persistent ? 1 : 0);
   if (!instance || actual_type(f.db, instance) != expected)
     throw std::runtime_error("Game VM could not allocate " + f.db.full_name(expected));
@@ -562,7 +564,7 @@ uintptr_t invoke_reference_method(lua_State *L, ReadFrame &f, uint32_t method,
   call.arguments = args.data();
   call.receiver = receiver;
   (void)function(f, method);
-  auto table = *reinterpret_cast<const uintptr_t *>(f.main.addr(0x12a7a798));
+  auto table = *reinterpret_cast<const uintptr_t *>(f.main.addr(f.addresses->wrappers));
   auto entry = table + sizeof(uintptr_t) * read<uint16_t>(db.byte_pool, sig + 2);
   if (!f.main.contains(entry) || !f.main.contains(entry + sizeof(uintptr_t) - 1))
     throw std::runtime_error("Managed invocation table unavailable");
@@ -572,6 +574,17 @@ uintptr_t invoke_reference_method(lua_State *L, ReadFrame &f, uint32_t method,
     throw std::runtime_error("Invalid managed signature wrapper");
   reinterpret_cast<void (*)(InvokeFrame *, uintptr_t)>(wrapper)(&call, ctx);
   return call.exception;
+}
+// The Switch build has no array bounds checks, so an index that throws on PC returns stray memory here.
+void require_object(uintptr_t address) {
+  for (int hop = 0; hop < 2; ++hop) {
+    uintptr_t next = 0;
+    iovec local{&next, sizeof(next)};
+    iovec remote{reinterpret_cast<void *>(address), sizeof(next)};
+    if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != sizeof(next))
+      throw std::runtime_error("Method returned an invalid object");
+    address = next;
+  }
 }
 int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
                  uintptr_t receiver, int arg, bool keep_box = false) {
@@ -657,7 +670,7 @@ int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
       args[i] = method_argument(L, f, arg + i, d.parameter_type(sig, i + 1), true);
     using Invoke = uintptr_t (*)(uintptr_t, const uint8_t *, uintptr_t,
                                  const uintptr_t *, uint32_t);
-    result = reinterpret_cast<Invoke>(f.main.addr(0x6b61f2c))(
+    result = reinterpret_cast<Invoke>(f.main.addr(f.addresses->invoke))(
         ctx, d.methods.data() + 12ull * method, receiver, args.data(), count);
   }
   auto &exception = *reinterpret_cast<uintptr_t *>(exception_frame + 0x18);
@@ -671,6 +684,8 @@ int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
   if (!skip && !result && result_kind != ValueKind::Reference &&
       result_kind != ValueKind::String && result_kind != ValueKind::Void)
     throw std::runtime_error("Missing boxed return value");
+  if (!skip && result && result_kind == ValueKind::Reference)
+    require_object(result);
   if (result_kind == ValueKind::Void || skip)
     lua_pushnil(L);
   else if (keep_box)
@@ -791,7 +806,7 @@ uintptr_t motion_node(ReadFrame &f, uintptr_t tree, uint64_t id) {
   if (!tree)
     return 0;
   using Lookup = uintptr_t (*)(uintptr_t, uint64_t);
-  return reinterpret_cast<Lookup>(f.main.addr(0x7d2513c))(tree, id);
+  return reinterpret_cast<Lookup>(f.main.addr(f.addresses->find_node))(tree, id);
 }
 int node_status(lua_State *L) {
   auto tree = layer_tree(L, lua_upvalueindex(2));
@@ -933,7 +948,7 @@ struct NativeTypes {
 int native_singleton(lua_State *L) {
   auto &f = frame(L);
   const char *name = luaL_checkstring(L, 1);
-  const auto &registry = *reinterpret_cast<const NativeTypes *>(f.main.addr(0x12a8c030));
+  const auto &registry = *reinterpret_cast<const NativeTypes *>(f.main.addr(f.addresses->native_types));
   if (registry.size > registry.capacity || (registry.size && !registry.items))
     return luaL_error(L, "Invalid native type registry");
   // Cache the index, not the instance. Revalidate it if the registry changes.
@@ -996,7 +1011,7 @@ int push_runtime_type(lua_State *L, ReadFrame &f, uint32_t id) {
     return 1;
   }
   // System.Object.GetType indexes the managed System.Type table by TDB ID.
-  auto slot = *reinterpret_cast<uintptr_t *>(f.main.addr(0x12674830));
+  auto slot = *reinterpret_cast<uintptr_t *>(f.main.addr(f.addresses->type_table));
   auto table = slot ? *reinterpret_cast<const uintptr_t *const *>(slot) : nullptr;
   if (!table)
     throw std::runtime_error("Runtime type table unavailable");
@@ -1313,7 +1328,7 @@ int descriptor_create_instance(lua_State *L) {
 }
 static uintptr_t camera_address(ReadFrame &f) {
   auto ctx = engine_context(f);
-  auto slot = *reinterpret_cast<const uintptr_t *>(f.main.addr(0x12674898));
+  auto slot = *reinterpret_cast<const uintptr_t *>(f.main.addr(f.addresses->scene_manager));
   auto scene = slot ? *reinterpret_cast<const uintptr_t *>(slot) : 0;
   using Get = uintptr_t (*)(uintptr_t, uintptr_t);
   auto view = scene ? reinterpret_cast<Get>(function(f, 734924))(ctx, scene) : 0;
@@ -1357,7 +1372,7 @@ uintptr_t current_vm_context(const Module &m) {
     return 0;
   int32_t index;
   memcpy(&index, reinterpret_cast<const char *>(layout) + 0x20, sizeof(index));
-  auto vm = *reinterpret_cast<const uintptr_t *>(m.addr(0x12950358));
+  auto vm = *reinterpret_cast<const uintptr_t *>(m.addr(find_addresses(m)->vm));
   if (!vm || index < 0 ||
       uint32_t(index) >= *reinterpret_cast<uint32_t *>(vm + 0x410))
     return 0;
@@ -1438,6 +1453,18 @@ int managed_pairs(lua_State *L) {
   }
   return lua_error(L);
 }
+int managed_length(lua_State *L) {
+  try {
+    auto &f = frame(L);
+    auto o = object(L, 1);
+    if (!isa(f.db, o.type, f.db.find("System.Array")))
+      throw std::runtime_error("Only managed arrays have a length");
+    return array_access(L, f, o, "get_size", 2);
+  } catch (const std::exception &e) {
+    lua_pushstring(L, e.what());
+  }
+  return lua_error(L);
+}
 void open_live_read(lua_State *L, ReadFrame &f) {
   lua_pushlightuserdata(L, &f);
   lua_rawsetp(L, LUA_REGISTRYINDEX, &frame_key);
@@ -1455,6 +1482,9 @@ void open_live_read(lua_State *L, ReadFrame &f) {
   lua_pushlightuserdata(L,&f);
   lua_pushcclosure(L,managed_pairs,1);
   lua_setfield(L,-2,"__pairs");
+  lua_pushlightuserdata(L, &f);
+  lua_pushcclosure(L, managed_length, 1);
+  lua_setfield(L, -2, "__len");
   lua_pushlightuserdata(L, &f);
   lua_pushcclosure(
       L,

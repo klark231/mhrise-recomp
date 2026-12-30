@@ -50,6 +50,7 @@
 #include "nnsdk/nvn/pipeline_compiler.h"
 #include "nnsdk/nvn/queue_state.h"
 #include "nnsdk/nvn/count_check.h"
+#include "nnsdk/nvn/hash_ahead.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/present_image.h"
 #include "nnsdk/nvn/texture_region.h"
@@ -285,10 +286,8 @@ bool prefetch_hashes() { return !NVN_FLAG("no_print_prefetch"); }
 // Huella de la memoria de una textura: entera si es pequeña; si no, 64 bytes de cada página de 4 KB
 // (los frames de vídeo cambian enteros; las texturas estáticas no cambian).
 // Cuatro cadenas independientes, como range_hash: los mismos bytes, sin esperar cada multiplicación.
-uint64_t content_hash(const Texture& t) {
+uint64_t content_hash(const uint8_t* p, size_t size) {
     constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL, kP2 = 0xC2B2AE3D27D4EB4FULL;
-    const size_t size = t.layout.total_size();
-    const uint8_t* p = t.storage;
     uint64_t v[4] = {size ^ kP1, size + kP2, size, size - kP1};
     auto round = [](uint64_t acc, uint64_t w) {
         acc += w * kP2;
@@ -733,6 +732,8 @@ bool watch_candidate(const Texture& t, bool changed_before) {
 
 class BufferCache {
 public:
+    explicit BufferCache(HashAhead& hashes) : ahead(hashes) {}
+    HashAhead& ahead;
     struct Entry {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;
@@ -797,7 +798,7 @@ public:
         }
         const auto* src = reinterpret_cast<const uint8_t*>(address);
         const auto hash_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        uint64_t h = range_hash(src, size);
+        uint64_t h = ahead.print(src, size, range_hash);
         if (prof) {
             prof->hashes++;
             prof->hash_bytes += size;
@@ -1030,6 +1031,7 @@ std::atomic<int> g_trace_request{0};          // request_trace: 1 ligera, 2 con 
 
 class Executor {
 public:
+    HashAhead hash_ahead_;
     bool run(const std::vector<const CommandList*>& lists);
     uint64_t last_submit() const { return submitted_.load(std::memory_order_acquire); }
     // true si el envío ya terminó (o termina antes del plazo). Sin g_mutex: no espera a la reproducción en curso.
@@ -1801,13 +1803,14 @@ private:
         uint64_t pool_epoch = 0;
         std::vector<uint64_t> pages;
         std::vector<HandleRun> runs;
+        uint64_t runs_hash = 0;
     };
     std::array<HandleTable, 32> handle_tables_;
     std::shared_ptr<const std::vector<TexturePoolEntry>> handle_textures_;
     std::shared_ptr<const std::vector<ResourceRef<Sampler>>> handle_samplers_;
     uint64_t handle_pool_epoch_ = 0;
     std::vector<std::pair<size_t, size_t>> handle_changes_;
-    const std::vector<HandleRun>* handle_runs(uintptr_t address, uint32_t count, const Resource& r);
+    const HandleTable* handle_runs(uintptr_t address, uint32_t count, const Resource& r);
     std::map<std::vector<uint64_t>, VkDescriptorSetLayout> bindless_layouts_;  // (binding, count, etapa) de cada array
     bool bindless_ = true;        // <datos>/no_bindless: los handles de los uniform buffers con la de reserva, como antes
     bool sampler_compare_af_ = false, sampler_game_af_ = false, sampler_no_shadows_ = false;
@@ -1815,7 +1818,7 @@ private:
     bool image_base_120_ = true;  // <datos>/image_base_128: las imágenes de gráficos desde c2[0x128], como antes
     VkSampler default_sampler_ = VK_NULL_HANDLE;
     uint32_t allocations_ = 0;
-    BufferCache buffer_cache_;
+    BufferCache buffer_cache_{hash_ahead_};
     // Uniform/storage buffers ya copiados en el envío en curso: el juego no puede cambiar esa memoria
     // hasta que la GPU lo ejecute, así que varios draws que enlazan el mismo rango comparten la copia.
     // Se vacía al empezar cada envío y con CopyBuffer (que sí escribe memoria a mitad de envío).
@@ -2168,6 +2171,7 @@ private:
     // preload_mirrors revisó y que nadie ha leído aún en este envío se vuelve a revisar al leerse, como si no se hubiera
     // adelantado (el primer draw que lo lee ve lo que había entonces, igual que antes).
     void cpu_wrote_mirrors(uint64_t address, uint64_t size) {
+        hash_ahead_.written(address, size);
         if (mirrors_.empty() || !size) return;
         auto it = mirrors_.upper_bound(address);
         if (it != mirrors_.begin()) --it;
@@ -3285,6 +3289,7 @@ void Executor::write_stamps(InFlight& f) {
         const uint64_t t = ticks[s.query] & stamp_mask_;
         const uint64_t report[2] = {0, static_cast<uint64_t>(static_cast<double>(t) * stamp_scale_) + s.extra};
         memcpy(reinterpret_cast<void*>(s.address), report, sizeof report);
+        hash_ahead_.written(s.address, sizeof report);
         if (!s.end) {
             frame_start_ticks_ = t;
         } else if (frame_start_ticks_ && t > frame_start_ticks_) {
@@ -3625,12 +3630,14 @@ bool Executor::run(const std::vector<const CommandList*>& lists) {
     begin();
     apply_astc_results();
     if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
+    if (!NVN_FLAG("no_hash_ahead")) hash_ahead_.start(frame_);
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
     run_serial_++;
     for (cur_list_ = 0; cur_list_ < lists.size(); cur_list_++)
         for (cur_index_ = 0; cur_index_ < lists[cur_list_]->commands.size(); cur_index_++)
             apply(lists[cur_list_]->commands[cur_index_]);
     run_lists_ = nullptr;
+    hash_ahead_.stop();
     if (!virtual_writes_.empty() && !publish_virtual_pool(nullptr, nullptr, Visibility::Submission)) cpu_publication_ok_ = false;
     finish();
     if (!linear_written_.empty()) return_linear_textures();
@@ -3944,7 +3951,10 @@ void Executor::apply(const Command& c) {
                 if (frame_ == trace_frame_ && v.address)
                     NVN_LOG("F ReportValue %u -> %#llx (había %08x)\n", v.value, static_cast<unsigned long long>(v.address),
                             *reinterpret_cast<const uint32_t*>(v.address));
-                if (v.address) *reinterpret_cast<volatile uint32_t*>(v.address) = v.value;
+                if (v.address) {
+                    *reinterpret_cast<volatile uint32_t*>(v.address) = v.value;
+                    hash_ahead_.written(v.address, sizeof v.value);
+                }
             } else if constexpr (std::is_same_v<T, cmd::CopyBuffer>) {
                 if (frame_ == trace_frame_)
                     NVN_LOG("F CopyBuffer %#llx -> %#llx (%llu bytes)\n", (unsigned long long)v.src, (unsigned long long)v.dst,
@@ -4043,6 +4053,7 @@ void Executor::apply(const Command& c) {
                 } else {
                     asm volatile("mrs %0, cntvct_el0" : "=r"(report[1]));
                     memcpy(reinterpret_cast<void*>(v.address), report, sizeof report);
+                    hash_ahead_.written(v.address, sizeof report);
                 }
                 if (frame_ == trace_frame_)
                     NVN_LOG("F ReportCounter tipo %d -> %#llx\n", v.type, static_cast<unsigned long long>(v.address));
@@ -4744,7 +4755,7 @@ void Executor::upload(Texture& t) {
                     static_cast<void*>(t.storage));
     }
     t.uploaded = false;  // a failed staging allocation must retry all unrecorded copies
-    t.content_hash = content_hash(t);
+    t.content_hash = content_hash(t.storage, t.layout.total_size());
     t.checked_frame = frame_;
     const TextureLayout& L = t.layout;
     const MemoryPool* pool = g_memory_pools.get(t.desc.pool);
@@ -5015,9 +5026,9 @@ bool Executor::cpu_texture_changed(Texture& t) {
         }
         return false;
     }
-    if (!prof_timing_) return content_hash(t) != t.content_hash;
+    if (!prof_timing_) return hash_ahead_.print(t.storage, t.layout.total_size(), content_hash) != t.content_hash;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool changed = content_hash(t) != t.content_hash;
+    const bool changed = hash_ahead_.print(t.storage, t.layout.total_size(), content_hash) != t.content_hash;
     fine_.tex_hashes++;
     fine_.tex_hash_bytes += t.layout.total_size();
     fine_.tex_hash_ns += ns_since(t0);
@@ -6647,7 +6658,7 @@ VkDescriptorSetLayout Executor::bindless_layout_locked(const nvnshader::Translat
 // Unassigned slots in an immutable pool snapshot all select the same default.
 // Keep the sampler independent: a missing image can still have a registered sampler.
 // Assigned slots are resolved live, including retirement, residency changes and feedback.
-const std::vector<Executor::HandleRun>* Executor::handle_runs(uintptr_t address, uint32_t count, const Resource& r) {
+const Executor::HandleTable* Executor::handle_runs(uintptr_t address, uint32_t count, const Resource& r) {
     const uint32_t shift = r.size_shift;
     if (count < 32 || shift >= 16) return nullptr;
     const uint64_t span = (uint64_t{count - 1} << shift) + sizeof(uint32_t);
@@ -6683,8 +6694,9 @@ const std::vector<Executor::HandleRun>* Executor::handle_runs(uintptr_t address,
             if (identity != previous) table.runs.push_back({k, identity ? word : UINT32_MAX});
             previous = identity;
         }
+        table.runs_hash = hash_bytes(table.runs.data(), table.runs.size() * sizeof(HandleRun));
     }
-    return &table.runs;
+    return &table;
 }
 
 // El set 1 de este draw o dispatch: cada elemento i de cada array con la textura cuyo handle está en el uniform buffer del
@@ -6759,10 +6771,15 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
                 if (!fast && bindless_ && u.address && u.size >= first_end) {
                     const uint64_t last = r.size_shift < 64 ? (u.size - first_end) >> r.size_shift : 0;
                     const uint32_t readable = static_cast<uint32_t>(std::min<uint64_t>(r.count, last + 1));
+                    const auto* words = reinterpret_cast<const uint8_t*>(u.address + r.cbuf_offset);
+                    // an unchanged watched table is not read again: its runs are all the resolution below reads
+                    if (const HandleTable* table = handle_runs(u.address + r.cbuf_offset, readable, r)) {
+                        mix(table->runs_hash);
+                        continue;
+                    }
                     for (uint32_t k = 0; k < readable; k++) {
                         uint32_t word;
-                        memcpy(&word, reinterpret_cast<const void*>(u.address + r.cbuf_offset + (uint64_t{k} << (r.size_shift & 63))),
-                               sizeof word);
+                        memcpy(&word, words + (uint64_t{k} << (r.size_shift & 63)), sizeof word);
                         mix(word);
                     }
                 }
@@ -6822,7 +6839,8 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
                 const uint64_t last = r.size_shift < 64 ? (u.size - first_end) >> r.size_shift : 0;
                 readable = static_cast<uint32_t>(std::min<uint64_t>(r.count, last + 1));
             }
-            const auto* runs = !trace && !loading_armed_ ? handle_runs(u.address + r.cbuf_offset, readable, r) : nullptr;
+            const HandleTable* table = !trace && !loading_armed_ ? handle_runs(u.address + r.cbuf_offset, readable, r) : nullptr;
+            const std::vector<HandleRun>* runs = table ? &table->runs : nullptr;
             const uint32_t entries = runs ? static_cast<uint32_t>(runs->size()) : readable;
             for (uint32_t i = 0; i < entries; ++i) {
                 const uint32_t k = runs ? (*runs)[i].first : i;
@@ -10805,7 +10823,10 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                              nullptr, 0, nullptr);
         prof_writebacks_++;
         finish(true);  // espera a la GPU; los datos siguen en el staging hasta que se reutilice el contexto
-        for (const Writeback& w : writebacks) memcpy(reinterpret_cast<void*>(w.address), w.staging, w.size);
+        for (const Writeback& w : writebacks) {
+            memcpy(reinterpret_cast<void*>(w.address), w.staging, w.size);
+            hash_ahead_.written(w.address, w.size);
+        }
         begin();
     }
     if (!read_ranges.empty()) read_after_dispatch(*cs, x, y, z, read_ranges, read_inputs);  // DEPURACIÓN
@@ -12323,7 +12344,11 @@ bool Executor::readback_texels(std::vector<TexelReadback>& copies) {
             NVN_LOG("GPU texture readback did not complete\n");
             return false;
         }
-        for (; first < stop; ++first) copies[first].publish();
+        for (; first < stop; ++first) {
+            copies[first].publish();
+            const Texture& t = *copies[first].texture;
+            hash_ahead_.written(reinterpret_cast<uint64_t>(t.storage), t.layout.total_size());
+        }
         // The fence and host copies are complete. Other slots can reuse these cached blocks.
         slot.texel_readback.reset();
         slot.texel_readback.trim(0);
@@ -12670,6 +12695,7 @@ void note_executor_lock_wait(uint64_t ns) {
     g_executor_lock_wait_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 void retire_texture_gpu(Texture& t) { g_executor.retire_texture(t); }
+void forget_memory(const uint8_t* data, size_t size) { g_executor.hash_ahead_.forget(data, size); }
 bool sync_texture_storage(Texture& t, const Texture::TexelWrite& region) {
     g_submit_queue.drain();
     return g_executor.sync_texture_storage(t, region);

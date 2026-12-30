@@ -8,6 +8,8 @@ struct PresentImage {
     VkSemaphore ready = VK_NULL_HANDLE;
     VkFence released = VK_NULL_HANDLE;
     bool pending = false;
+    VkImageView view = VK_NULL_HANDLE;  // Linux, with an overlay (linux/overlay.h)
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
 };
 
 inline void present_image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {

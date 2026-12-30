@@ -347,6 +347,7 @@ inline void lock_executor(std::unique_lock<std::recursive_mutex>& lock) {
     note_executor_lock_wait(static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
 }
+void forget_memory(const uint8_t* data, size_t size);  // with executor_mutex(), before unmapping it
 void retire_texture_gpu(Texture& t);  // deja la textura sin imagen
 void retire_sampler(VkSampler sampler);
 

@@ -2,7 +2,13 @@
 // de la ventana del juego (1280x720) son nuestras; al presentar se copian a la imagen del swapchain.
 // Primer paso: se presenta el último ClearColor que el juego hizo sobre la textura.
 
+#ifdef __ANDROID__
 #include <android/native_window.h>
+#else
+#include <SDL3/SDL_vulkan.h>
+
+#include "linux/overlay.h"
+#endif
 #include <pthread.h>
 
 #include <algorithm>
@@ -94,15 +100,29 @@ bool init_presenter(nvn::VkContext& c) {
     return false;
 }
 
+#ifndef __ANDROID__
+VkExtent2D window_size() {
+    const uint64_t size = nnsdk::host().window_state->size.load(std::memory_order_acquire);
+    return {static_cast<uint32_t>(size), static_cast<uint32_t>(size >> 32)};
+}
+#endif
+
 bool build_swapchain(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
     if (!c || !init_presenter(*c)) return false;
+#ifdef __ANDROID__
     VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
     sci.window = static_cast<ANativeWindow*>(w.native_window);
     if (VkResult r = vkCreateAndroidSurfaceKHR(c->instance, &sci, nullptr, &w.surface); r != VK_SUCCESS) {
         NVN_LOG("vkCreateAndroidSurfaceKHR: %s\n", nvn::vk_result_name(r));
         return false;
     }
+#else
+    if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(w.native_window), c->instance, nullptr, &w.surface)) {
+        NVN_LOG("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+        return false;
+    }
+#endif
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->gpu, w.surface, &caps) != VK_SUCCESS) return false;
     uint32_t count = 0;
@@ -117,6 +137,9 @@ bool build_swapchain(nvn::Window& w) {
     // da el tamaño ya en horizontal (1920x1080) con una rotación de 90°. Pretransformar obligaría a
     // dibujar girado (el blit no puede), así que se pide sin transformar y la gira el compositor.
     w.extent = caps.currentExtent;
+#ifndef __ANDROID__
+    if (w.extent.width == UINT32_MAX) w.extent = window_size();  // Wayland: the swapchain sets it
+#endif
     VkSurfaceTransformFlagBitsKHR transform = caps.currentTransform;
     if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     NVN_LOG("swapchain %ux%u (transformación actual 0x%x, usada 0x%x)\n", w.extent.width, w.extent.height,
@@ -156,6 +179,9 @@ bool build_swapchain(nvn::Window& w) {
         }
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (c->present_fences && vkCreateFence(c->device, &fi, nullptr, &w.images[i].released) != VK_SUCCESS) return false;
+#ifndef __ANDROID__
+        if (!nvn::overlay::create_target(w.images[i], w.format, w.extent)) return false;
+#endif
     }
 
     NVN_LOG("swapchain %ux%u, %u imágenes, formato %d, present fences %d\n",
@@ -168,6 +194,9 @@ void destroy_swapchain(nvn::Window& w) {
     if (!c) return;
     for (auto& image : w.images) {
         if (image.pending) vkWaitForFences(c->device, 1, &image.released, VK_TRUE, UINT64_MAX);
+#ifndef __ANDROID__
+        nvn::overlay::destroy_target(image);
+#endif
         vkDestroyFence(c->device, image.released, nullptr);
         vkDestroySemaphore(c->device, image.ready, nullptr);
     }
@@ -307,9 +336,13 @@ LsfgPacer g_lsfg_pacer;
 // 7,5 y 60 fps el juego va a su velocidad (no a cámara lenta como NieR), pero forzar el intervalo 1 al presentar no
 // basta para 60: el limitador del juego seguía en 30. Con <datos>/60fps se le pone MaxFps 60 en cada present (el juego lo
 // vuelve a poner en 30 al cambiar de escena) y al quitarlo se le devuelve lo suyo.
-constexpr size_t kAppPointer = 0x12950348;      // via.Application* (dato de main)
-constexpr size_t kLimiterLoad = 0x6b04828;      // ldr s1, [x19, #0x434]: el MaxFps que lee el limitador
 constexpr uint32_t kLimiterLoadCode = 0xBD443661;
+struct ClockAddresses {
+    const char* version;
+    size_t app;      // via.Application* (dato de main)
+    size_t limiter;  // ldr s1, [x19, #0x434]: el MaxFps que lee el limitador
+};
+constexpr ClockAddresses kClocks[] = {{"16.0.1", 0x12950348, 0x6b04828}, {"16.0.2", 0x1295b3f0, 0x6b10758}};
 struct GameClock {  // App+0x41c..0x434
     float dt60, frame_ms, dt, unused[2], base, max_fps;
 };
@@ -317,14 +350,18 @@ static_assert(sizeof(GameClock) == 0x434 + 4 - 0x41c);
 
 GameClock* game_clock() {
     static const uint8_t* base = nnsdk::host().main_base;
-    static const bool known = [] {
-        const bool ok = base && nnsdk::host().main_size > kAppPointer + 8 &&
-                        *reinterpret_cast<const uint32_t*>(base + kLimiterLoad) == kLimiterLoadCode;
-        NVN_LOG("reloj del juego: %s\n", ok ? "MH Rise 16.0.1 (App en main+0x12950348)" : "no es el main conocido: sin tocar MaxFps");
-        return ok;
+    static const ClockAddresses* known = [] () -> const ClockAddresses* {
+        for (const ClockAddresses& a : kClocks)
+            if (base && nnsdk::host().main_size > a.app + 8 &&
+                *reinterpret_cast<const uint32_t*>(base + a.limiter) == kLimiterLoadCode) {
+                NVN_LOG("reloj del juego: MH Rise %s (App en main+%#zx)\n", a.version, a.app);
+                return &a;
+            }
+        NVN_LOG("reloj del juego: no es el main conocido: sin tocar MaxFps\n");
+        return nullptr;
     }();
     if (!known) return nullptr;
-    const uint64_t app = *reinterpret_cast<const volatile uint64_t*>(base + kAppPointer);
+    const uint64_t app = *reinterpret_cast<const volatile uint64_t*>(base + known->app);
     if (!app) return nullptr;  // aún sin via.Application
     auto* c = reinterpret_cast<GameClock*>(app + 0x41c);
     return c->base == 60.0f ? c : nullptr;
@@ -347,11 +384,18 @@ GameClock* game_clock() {
 // profundidad y el resto de la escena ya son de 1280x720, así que el ratio puede subir hasta llenarla. <datos>/resolution_576,
 // resolution_648 o resolution_720: la escena a 1024x576, 1152x648 o 1280x720 (720p de verdad, sin escalar del juego), y
 // la dinámica baja desde ahí con los mismos pasos. Sin ninguno, 960x540 como el juego.
-constexpr size_t kRendererPointer = 0x12950538;  // via.render.Renderer* (dato de main)
 constexpr size_t kRateField = 0x1a78;
-constexpr size_t kRateSetter = 0x78a0ea0;  // set_ImageQualityRate: adrp/ldr del Renderer y str s0, [x8, #0x1a78]
-constexpr uint32_t kRateSetterCode[3] = {0x90058588, 0xF9429D08, 0xBD1A7900};
-constexpr size_t kRateLoad = 0x7936e20;  // ldr s1, [x8, #0x1a78] en la actualización de RenderOutput
+struct RateAddresses {
+    const char* version;
+    size_t renderer;          // via.render.Renderer* (dato de main)
+    size_t setter;            // set_ImageQualityRate: adrp/ldr del Renderer y str s0, [x8, #0x1a78]
+    uint32_t setter_code[3];
+    size_t load;              // ldr s1, [x8, #0x1a78] en la actualización de RenderOutput
+};
+constexpr RateAddresses kRateAddresses[] = {
+    {"16.0.1", 0x12950538, 0x78a0ea0, {0x90058588, 0xF9429D08, 0xBD1A7900}, 0x7936e20},
+    {"16.0.2", 0x1295b5e0, 0x78acec0, {0xF0058568, 0xF942F108, 0xBD1A7900}, 0x7942e90},
+};
 constexpr uint32_t kRateLoadCode = 0xBD5A7901;
 constexpr float kRates[] = {1.0f, 0.93334f, 0.86667f, 0.80001f, 0.73334f};  // un poco por encima: floor no pierde un píxel
 constexpr int kLevels = static_cast<int>(std::size(kRates));
@@ -388,17 +432,19 @@ DynamicResolution g_dynres;
 
 volatile float* game_quality_rate() {
     static const uint8_t* base = nnsdk::host().main_base;
-    static const bool known = [] {
-        const auto* code = reinterpret_cast<const uint32_t*>(base + kRateSetter);
-        const bool ok = base && nnsdk::host().main_size > kRendererPointer + 8 && code[0] == kRateSetterCode[0] &&
-                        code[1] == kRateSetterCode[1] && code[2] == kRateSetterCode[2] &&
-                        *reinterpret_cast<const uint32_t*>(base + kRateLoad) == kRateLoadCode;
-        NVN_LOG("resolución dinámica: %s\n", ok ? "MH Rise 16.0.1 (Renderer en main+0x12950538, ImageQualityRate en +0x1a78)"
-                                                : "no es el main conocido: sin tocar la resolución");
-        return ok;
+    static const RateAddresses* known = [] () -> const RateAddresses* {
+        for (const RateAddresses& a : kRateAddresses)
+            if (base && nnsdk::host().main_size > a.renderer + 8 &&
+                !memcmp(base + a.setter, a.setter_code, sizeof a.setter_code) &&
+                *reinterpret_cast<const uint32_t*>(base + a.load) == kRateLoadCode) {
+                NVN_LOG("resolución dinámica: MH Rise %s (Renderer en main+%#zx, ImageQualityRate en +0x1a78)\n", a.version, a.renderer);
+                return &a;
+            }
+        NVN_LOG("resolución dinámica: no es el main conocido: sin tocar la resolución\n");
+        return nullptr;
     }();
     if (!known) return nullptr;
-    const uint64_t renderer = *reinterpret_cast<const volatile uint64_t*>(base + kRendererPointer);
+    const uint64_t renderer = *reinterpret_cast<const volatile uint64_t*>(base + known->renderer);
     return renderer ? reinterpret_cast<volatile float*>(renderer + kRateField) : nullptr;
 }
 
@@ -529,6 +575,7 @@ void log_pace(const nvn::Window& w) {
 // que bajar el límite ahorra GPU y batería sin cámara lenta; subirlo pide más. En las cargas el juego pide 60 y se le deja
 // (un límite bajo las alargaría).
 int fps_cap() {
+    if (NVN_FLAG("fps_120")) return 120;
     if (NVN_FLAG("60fps")) return 60;
     if (NVN_FLAG("fps_45")) return 45;
     if (NVN_FLAG("fps_40")) return 40;
@@ -571,6 +618,9 @@ float game_max_fps(int cap) {
 void follow_native_window(nvn::Window& w) {
     NnsdkWindow* state = nnsdk::host().window_state;
     const uint32_t serial = state ? state->serial.load(std::memory_order_acquire) : 0;
+#ifndef __ANDROID__
+    if (state && serial != state->done.load(std::memory_order_relaxed)) w.rebuild = true;  // it changed size
+#endif
     if (!w.rebuild && (!state || serial == state->done.load(std::memory_order_relaxed))) return;
     void* now = state ? state->window.load(std::memory_order_acquire) : w.native_window;
     nvn::VkContext* c = nvn::vk();
@@ -673,6 +723,12 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         vkCmdClearColorImage(slot.cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     }
     hud::record(slot.hud, slot.cmd, target.image, w.extent, w.format);
+#ifndef __ANDROID__
+    {
+        std::lock_guard queue_lock(vk_queue_mutex());  // a changed font texture goes up on the queue
+        overlay::record(slot.cmd, w, target.image);
+    }
+#endif
     const auto final_layout = slot.probe.record(slot.cmd, t, crop, w, target.image, path);
     present_image_barrier(slot.cmd, target.image, final_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if ((r = vkEndCommandBuffer(slot.cmd)) != VK_SUCCESS ||

@@ -166,11 +166,12 @@ with adb); changing that setting in the menu moves it into the ini.
 | `tight_barriers` | Skip empty GPU barriers (Settings → Performance, off by default): the full barriers with nothing recorded since the previous one (about half of the ~250 a frame) are skipped; each still drained the GPU on Turnip. Live. |
 | `barrier_bits` | Lighter GPU barriers (Settings → Performance, off by default). NVN's barrier carries bits: four order work (0x1 primitives, 0x2 fragments, 0x4 fragments of the same tile, 0x8 indirect data) and four only invalidate caches (textures, shader code, texture descriptors, ZCull). With this on, a barrier that orders only fragments (0x2/0x4 without 0x1 or 0x8) waits for the fragment stages instead of everything (on Turnip, a cache flush instead of a wait for idle), with a full one before the next compute dispatch to be safe; one that orders nothing is dropped (MH Rise sends none). In a hunt about half of the ~200 a frame are fragment-only. The performance profile's `perfil barreras de NVN` line counts the game's barriers by their bits and how many went fragment-only. Live. |
 | `fast_textures` | Speed over accuracy (Settings → Performance → Fast textures, off by default): set 1's textures cached by where the game keeps their handles, through texture uploads; CPU-rewritten textures checked every other frame. Blood as big patches, magnified particles or a texture a frame late can come back. Live. |
+| `no_hash_ahead` | Checks of game memory (CPU-written textures, cached meshes) back on the render thread instead of a helper thread, for comparing. |
 | `dynamic_state`, `vertex_input_state` | Extended dynamic state and vertex input dynamic state (Settings → Graphics → Extensions, shown only where the driver has `VK_EXT_extended_dynamic_state` / `VK_EXT_vertex_input_dynamic_state`; off by default). The first sets cull mode, front face, depth test/write/compare and the stencil test and ops per draw; the second the vertex attributes' formats and the streams' strides and step rates. Either way, far fewer pipelines to build and switch. At start-up. |
 | `no_adpf` | No Android performance hints (Android 13+: the frame's threads report their work each frame so the system raises the clocks in time). Live. |
 | `no_affinity` | Doesn't pin the frame's three threads to the fast cores (they're only pinned when the phone has at least three fast cores). Live. |
 | `no_hud_heat` | Hides the overlay's HEAT line (Android's thermal headroom: 100 % is hard throttling). |
-| `fps_20`, `fps_25`, `fps_40`, `fps_45` | FPS limit other than the game's 30 (`60fps` for 60). The game measures each frame's length, so it keeps its normal speed: a lower limit saves GPU, heat and battery without slow motion. Loading screens still run at 60. Live. |
+| `fps_20`, `fps_25`, `fps_40`, `fps_45` | FPS limit other than the game's 30 (`60fps` for 60, `fps_120` for 120). The game measures each frame's length, so it keeps its normal speed: a lower limit saves GPU, heat and battery without slow motion. Loading screens still run at 60. Live. |
 | `no_shadows` | Shadows off: the shadow maps aren't drawn and every shadow lookup reads as lit. Live. |
 | `fast_depth` | The colour pass draws with GEQUAL instead of EQUAL against the depth pre-pass (MH Rise uses reversed Z), which keeps Adreno's LRZ early rejection on. Meshes the pre-pass drew with a pixel shader (cut-outs: grass, leaves) keep EQUAL, or they would show as whole cards. Graphics → Fast depth test. Live. |
 | `no_dynamic_shadows` | No shadows from things that move (the Renderer's DynamicShadowEnable, set through the game's own setter): the PC's Dynamic Shadows off. Graphics → Dynamic shadows. Live. |
@@ -289,6 +290,25 @@ workflow when a `v*` tag is pushed, signed with the key in the `RELEASE_KEYSTORE
 secrets (alias `recomp`). For development, `tools/apk.sh` builds, installs, starts the game on the device connected by
 adb and prints its log. The Python scripts in `tools/` are analysis helpers that work on your own extracted files in
 `work/` (ignored by git).
+
+### Linux (ARM64)
+
+`runtime` also builds for ARM64 Linux, as the program `mhrise` with `libnnsdk.so` next to it. It needs clang, lld,
+CMake, Python 3, pkg-config, SDL3, FFmpeg, zlib, the Vulkan headers and a Vulkan driver.
+
+```bash
+tools/setup.sh
+CC=clang CXX=clang++ cmake -S runtime -B build/linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build/linux -j4
+build/linux/mhrise <data folder>
+```
+
+The data folder holds `exefs/`, `romfs/` and, for DLC, `aoc/<index>/`. A controller is needed. The menus of the Android
+app aren't there: options go in `mhr.ini`, and the hunter's name in `nombre.txt` (one line), both in the data folder.
+
+`-DMHRISE_LUA_DEBUG=ON` adds the [Lua runtime for mods](#lua-scripts), which also needs fontconfig and a Noto Sans CJK
+font. Scripts go in `<data folder>/mods/<mod name>/reframework/`, and L3 + R3 open the MOD UI. `d2d` images and typing
+into a script's text fields aren't there yet.
 
 ## Reporting a graphics bug
 

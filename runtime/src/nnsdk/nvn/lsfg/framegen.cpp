@@ -44,6 +44,9 @@
 #include "nnsdk/nvn/lsfg/motion.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
+#ifndef __ANDROID__
+#include "linux/overlay.h"
+#endif
 
 namespace nvn::lsfg {
 
@@ -555,6 +558,9 @@ bool FrameGen::record_blit(hud::Uploads& uploads, VkCommandBuffer blit, const Wi
     const Image& out = chain_->output();
     compose_picture(blit, out.image, out.view, out.extent, {{0,0}, out.extent}, image, w.format, w.extent);
     hud::record(uploads, blit, image, w.extent, w.format);
+#ifndef __ANDROID__
+    overlay::record(blit, w, image);
+#endif
     present_image_barrier(blit, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (VkResult r = vkEndCommandBuffer(blit); r != VK_SUCCESS)
         return disable(std::string("vkEndCommandBuffer: ") + vk_result_name(r)), false;

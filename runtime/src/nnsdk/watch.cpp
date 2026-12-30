@@ -6,6 +6,7 @@
 
 #include "nnsdk/watch.h"
 
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -114,12 +115,15 @@ bool on_fault(uintptr_t a) {
     return true;
 }
 
+thread_local sigjmp_buf* t_escape = nullptr;  // try_read on this thread: where a fault goes
+
 void on_segv(int sig, siginfo_t* info, void* ctx) {
     // El kernel de la Flip da SEGV_MAPERR (no ACCERR) al escribir en una página compartida de solo lectura: vale
     // cualquiera de los dos si la página está vigilada.
     if (info && (info->si_code == SEGV_ACCERR || info->si_code == SEGV_MAPERR) &&
         on_fault(reinterpret_cast<uintptr_t>(info->si_addr)))
         return;
+    if (t_escape) siglongjmp(*t_escape, 1);  // SIGSEGV is not blocked in this handler (SA_NODEFER): no mask to restore
     if (g_old_segv.sa_flags & SA_SIGINFO) {
         if (g_old_segv.sa_sigaction) g_old_segv.sa_sigaction(sig, info, ctx);
     } else if (g_old_segv.sa_handler == SIG_DFL) {
@@ -320,6 +324,19 @@ void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::v
         }
         protect_runs(close);
     }
+}
+
+bool try_read(void (*read)(void*), void* arg) {
+    install_handler();
+    sigjmp_buf escape;
+    if (sigsetjmp(escape, 0)) {
+        t_escape = nullptr;
+        return false;
+    }
+    t_escape = &escape;
+    read(arg);
+    t_escape = nullptr;
+    return true;
 }
 
 uint64_t faults() { return g_faults.load(std::memory_order_relaxed); }
