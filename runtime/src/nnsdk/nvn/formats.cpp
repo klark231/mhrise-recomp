@@ -1,8 +1,11 @@
 #include "nnsdk/nvn/formats.h"
 
 #include "nnsdk/nvn/nvn.h"
+#include "nnsdk/nvn/texture_view.h"
 
+#include <algorithm>
 #include <atomic>
+#include <iterator>
 
 namespace nvn {
 
@@ -179,6 +182,18 @@ const FormatInfo* format_info(int nvn_format) {
         return nullptr;
     }
     return &kFormats[nvn_format];
+}
+
+std::vector<VkFormat> compressible_view_formats(VkFormat format) {
+    auto listed = [](const FormatInfo& f) {
+        return f.block == 1 && f.vk != VK_FORMAT_UNDEFINED && f.vk != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && !is_depth_format(f.vk);
+    };
+    const auto* own = std::find_if(std::begin(kFormats), std::end(kFormats), [&](const FormatInfo& f) { return f.vk == format && listed(f); });
+    if (own == std::end(kFormats)) return {};
+    std::vector<VkFormat> formats;
+    for (const FormatInfo& f : kFormats)
+        if (listed(f) && f.bytes == own->bytes && std::find(formats.begin(), formats.end(), f.vk) == formats.end()) formats.push_back(f.vk);
+    return formats;
 }
 
 namespace {

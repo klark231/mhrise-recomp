@@ -29,11 +29,18 @@ bool watchable(uintptr_t address, size_t size);
 // Las páginas de 4 KB de [address, address + size) que cambiaron desde la última llamada con estas claves (keys: una
 // por página, del que llama; vacío la primera vez): quedan cerradas y se devuelven en tramos (offset, bytes) desde
 // address, para copiarlas justo después.
+// (keys: one more at the end, when they were last looked at: whole blocks with no change since then are passed by.)
 void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs);
+
+// Runs read(arg) over game memory that may have been unmapped since it was listed: false if it faulted.
+bool try_read(void (*read)(void*), void* arg);
 
 // Perfil: escrituras vigiladas que saltaron, tramos cerrados (llamadas a mprotect) y el tiempo en ellas.
 uint64_t faults();
 uint64_t protects();
 uint64_t protect_ns();
+// Pages collect() went over, and those it passed by in blocks with nothing new since that caller's last look.
+uint64_t pages_looked();
+uint64_t pages_passed();
 
 }  // namespace nnsdk::watch

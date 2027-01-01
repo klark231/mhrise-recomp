@@ -88,7 +88,7 @@ VkImageViewType view_type(int target, ViewUse use) {
     }
 }
 VkFormat view_format(const Texture& t, const TextureViewDesc& v) {
-    if (!t.mutable_format || t.astc || !(v.flags & kViewFormat)) return t.vk_format;
+    if (!t.mutable_format || t.astc || t.hdr_picture || !(v.flags & kViewFormat)) return t.vk_format;
     const auto* info = format_info(v.format);
     if (!info || info->vk == VK_FORMAT_UNDEFINED) return t.vk_format;
     if (is_depth_format(t.vk_format) && is_depth_format(info->vk)) return t.vk_format;

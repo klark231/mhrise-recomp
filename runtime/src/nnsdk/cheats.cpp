@@ -536,6 +536,9 @@ void cheat_thread() {
 }  // namespace
 
 namespace nnsdk {
+bool write_main_code(size_t offset, uint32_t instruction) {
+    return write_mem(reinterpret_cast<uint64_t>(host().main_base) + offset, instruction, sizeof instruction);
+}
 // From nnsdk_attach: the thread only does anything once a cheat is turned on
 void start_cheats() {
     static std::once_flag once;

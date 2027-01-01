@@ -32,6 +32,7 @@
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/objects.h"
+#include "nnsdk/nvn/hdr.h"
 #include "nnsdk/nvn/spirv_cache.h"
 #include "nvn_shader.h"
 #include "nvn_traductor_huella.h"  // NVN_TRADUCTOR_HUELLA (la genera runtime/recompiler/CMakeLists.txt)
@@ -170,25 +171,34 @@ bool c1_allowed(uint64_t print) { return listed_in("with_c1", print); }
 // spirv-opt (the BRX rule below), not every compute. spirv-opt on a new compute shader froze the game for seconds the
 // first time an attack or effect used it (4 shaders, 4.3 s on an A725 with Turnip). <data>/spirv_opt_compute: every
 // compute shader again, as before.
-bool mesa_driver() {
-    static const bool yes = [] {
-        nvn::VkContext* c = nvn::vk();
-        if (!c) return false;
+VkDriverId driver_id() {
+    static const VkDriverId id = [] {
         VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
-        if (vkGetPhysicalDeviceProperties2) vkGetPhysicalDeviceProperties2(c->gpu, &p2);
-        switch (driver.driverID) {
-            case VK_DRIVER_ID_MESA_TURNIP:
-            case VK_DRIVER_ID_MESA_PANVK:
-            case VK_DRIVER_ID_MESA_RADV:
-            case VK_DRIVER_ID_MESA_LLVMPIPE:
-            case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
-                return true;
-            default:
-                return false;
-        }
+        if (nvn::VkContext* c = nvn::vk(); c && vkGetPhysicalDeviceProperties2) vkGetPhysicalDeviceProperties2(c->gpu, &p2);
+        return driver.driverID;
     }();
-    return yes;
+    return id;
+}
+
+bool mesa_driver() {
+    switch (driver_id()) {
+        case VK_DRIVER_ID_MESA_TURNIP:
+        case VK_DRIVER_ID_MESA_PANVK:
+        case VK_DRIVER_ID_MESA_RADV:
+        case VK_DRIVER_ID_MESA_LLVMPIPE:
+        case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Turnip compiles a BRX's flow fine without spirv-opt, which took 0.4 s for each of an attack's particle shaders (the
+// game stood still 1.4 s). <data>/spirv_opt_brx: through spirv-opt there too
+bool optimize_switches() {
+    if (driver_id() == VK_DRIVER_ID_MESA_TURNIP) return NVN_FLAG("spirv_opt_brx");
+    return !NVN_FLAG("no_spirv_opt_brx");
 }
 
 uint32_t spirv_opt_stages() {
@@ -284,6 +294,7 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     h.u32(o.broken_subgroup_shuffle);
     h.u32(o.broken_unreachable);
     if (o.broken_pack_half) h.u32(0x48414C34);  // (only where it's on; 3: F2F.F16.F32 through it too; 4: the point size)
+    if (o.early_depth_test) h.u32(0x4541525A);  // (only the shaders that ask for it: the rest keep their keys)
     if (o.demote_reorder) h.u32(0x44454D4F);  // (only where it's on: other GPUs keep their keys)
     if (o.warp_barriers) h.u32(0x57415250);  // (only where it's on: other GPUs keep their keys)
     if (!o.multi_viewport) h.u32(0x4D56);  // (solo sin multiViewport: las claves de siempre no cambian)
@@ -350,6 +361,12 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         uint32_t stage = 0;
         memcpy(&stage, control + 0x714, 4);
         options.compute_hint = stage == 5;
+        // The depth test before the shader: in MH Rise only the four of the GPU occlusion test (they mark the box as
+        // visible in a buffer) and one more of 13,356 pixel shaders have it. Without it the test comes after a shader
+        // with storage writes, so every box on the screen was marked, hidden or not. <data>/no_early_depth: as before.
+        uint32_t early = 0;
+        memcpy(&early, control + 0x718, 4);
+        options.early_depth_test = stage == 1 && (early & 0xFF) == 1 && !NVN_FLAG("no_early_depth");
     }
     // c1 (constantes tras el código): Eden lee de ahí las tablas de salto de los BRX (switch del shader). En los shaders
     // gráficos sí: sin ellas los casos no se traducen y el valor del switch queda con basura (la piel mojada de 2B y 9S,
@@ -364,6 +381,8 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     const bool compute = magic == nvnshader::kNvnComputeCodeMagic;
     const uint64_t print = code_print(out, bound);
     out.print = print;
+    if (options.early_depth_test && !t_prefetch)
+        NVN_LOG("pixel %016llx: depth test before the shader, as it asks (no_early_depth: ignored)\n", static_cast<unsigned long long>(print));
     {
         std::lock_guard lock(g_prints_mutex);
         g_prints.insert(print);
@@ -545,7 +564,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     // al arrancar: como antes.
     const uint32_t stage_bit = 1u << static_cast<uint32_t>(out.shader.stage);
     // (Compute shaders too, on Mesa drivers, where they don't all go through spirv-opt.)
-    if (ok && out.shader.has_brx && !(options.optimize_stages & stage_bit) && !NVN_FLAG("no_spirv_opt_brx")) {
+    if (ok && out.shader.has_brx && !(options.optimize_stages & stage_bit) && optimize_switches()) {
         nvnshader::Options opt = options;
         opt.optimize_stages |= stage_bit;
         nvn::spirv_cache::Key opt_key;
@@ -650,6 +669,8 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         }
         out.shader.count_check = true;
     }
+    if (nvn::hdr::wanted() && print == nvn::hdr::kUpscaleShader)
+        NVN_LOG("hdr: upscale shader %s\n", nvn::hdr::keep_highlights(out.shader.spirv) ? "without its clamp" : "unchanged");
     nvn::VkContext* c = nvn::vk();
     if (VkResult r = nvn::create_shader_module(c->device, out.shader.spirv, &out.module); r != VK_SUCCESS) {
         NVN_LOG("vkCreateShaderModule: %s\n", nvn::vk_result_name(r));
@@ -718,6 +739,17 @@ void set_stage_constants(nvn::ProgramStage& stage) {
 // spirv.bin hasta su tope (128 MB) y dobló pipelines.bin (35 → 72 MB, las pipelines que calienta); al guardarlos la SD
 // se saturaba (69 % de espera de E/S) y el juego, que lee sus datos de la misma SD, iba a 1 fps en el tablón de misiones
 // (5-11). Las pipelines gráficas en segundo plano (executor.cpp) son las que quitan los tirones del combate.
+// On by default on Linux (<data>/no_shader_preload, live, turns it off): an attack's particle shaders cost 0.5 s of
+// freeze the first time on an Adreno 830. Only the large ones, about 250 of the 750 compute shaders pinned in a hunt.
+bool preload_on() {
+#ifdef __ANDROID__
+    return NVN_FLAG("shader_preload");
+#else
+    return !NVN_FLAG("no_shader_preload");
+#endif
+}
+constexpr size_t kPreloadMinCode = 32 << 10;
+
 struct PrefetchJob {
     uint64_t code;
     const void* control;
@@ -799,9 +831,10 @@ void prefetch_loop() {
             g_prefetch_queue.pop_back();
         }
         std::this_thread::sleep_until(job.at + std::chrono::milliseconds(50));
-        if (!NVN_FLAG("shader_preload")) continue;
+        if (!preload_on()) continue;
         Snapshot first, second;
         if (!take_snapshot(job.code, job.control, first) || !known_stage(first) || !compute_snapshot(first)) continue;
+        if (first.code.size() < kPreloadMinCode) continue;
         if (available_mb() < 1536) {  // el sistema va justo: más tarde
             std::this_thread::sleep_for(std::chrono::seconds(2));
             job.at = std::chrono::steady_clock::now();
@@ -831,7 +864,7 @@ void prefetch_loop() {
 }
 
 void prefetch(uint64_t code, const void* control) {
-    if (!code || !NVN_FLAG("shader_preload")) return;
+    if (!code || !preload_on()) return;
     static std::once_flag started;
     std::call_once(started, [] {
         std::thread(prefetch_loop).detach();  // vive lo que el proceso

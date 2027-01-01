@@ -146,6 +146,7 @@ struct Texture {
     uint64_t content_version = 1;  // image writes invalidate a sampled attachment snapshot
     uint32_t returned = 0;         // times its level 0 went back to its memory (linear: the CPU reads it, executor.cpp)
     bool rt_recurring = false;
+    bool hdr_picture = false;    // a window texture with <data>/hdr: 16-bit float, the picture goes on above 1
     bool storage_image = false;  // la imagen se creó con STORAGE: se puede enlazar como imagen (ejecutor)
     bool uploaded = false;
     bool mapping_changed = false;  // Atomic access after registration: MapVirtual can run on the streaming thread.
@@ -160,6 +161,7 @@ struct Texture {
     std::vector<uint64_t> astc_pending;
     // Unwatched changing textures are checked in full; static ones are audited on staggered frames.
     uint64_t full_check_until = 0;
+    uint64_t expected_full_check = 0;  // the next_full_check that the hash threads already know of
     uint64_t next_full_check = 0;
     MipResidency residency;
     VkImage level_hash_image = VK_NULL_HANDLE;  // la imagen a la que corresponden (otra imagen: se sube entera)
@@ -174,6 +176,11 @@ struct Texture {
     bool no_watch = false;
     uint8_t watch_rewrites = 0;  // cambios seguidos con más de media textura escrita
     std::vector<uint64_t> watch_keys;
+    // The others: once the sampled print has stayed the same, it is not made again until one of their pages is written
+    // (Executor::print_unwritten)
+    bool print_watched = false;
+    uint8_t print_same = 0, print_written = 0;  // checks with the same print, checks that found a page written
+    std::vector<uint64_t> print_keys;
     uint64_t watch_submit = ~uint64_t{0};
     uint64_t view_memo_serial = 0;
     TextureViewDesc view_memo_desc{};
@@ -220,7 +227,7 @@ struct Sampler {
     // 4x forzado (<datos>/af_compare). En los demás: sin ese mínimo, el que pide el juego (<datos>/game_af).
     // Se retira con vk.
     VkSampler vk_af = VK_NULL_HANDLE;
-    // Con las sombras apagadas (<datos>/no_shadows, en vivo; Executor::sampler): el de comparación que siempre pasa. Se
+    // Con las sombras apagadas (<datos>/no_shadows, en vivo; Executor::sampler): el de comparación que nunca pasa. Se
     // retira con vk.
     VkSampler vk_lit = VK_NULL_HANDLE;
 };
@@ -238,14 +245,12 @@ struct DescriptorPool {
     std::vector<ResourceRef<Sampler>> samplers;
     // RegisterTexture may run on the resource thread while NvnSubmit resolves a handle.
     // A binding owns a copy of both the image identity and its registered view.
-    TexturePoolEntry texture_at(uint32_t id) const {
-        std::lock_guard lock(entries_mutex);
-        return id < textures.size() ? textures[id] : TexturePoolEntry{};
-    }
+    // With the executor lock (texture_at and sampler_at): what they found is kept until the next registration.
+    TexturePoolEntry texture_at(uint32_t id) const { return found(found_textures_, textures, id); }
     void register_texture(uint32_t id, const TexturePoolEntry& entry) {
         std::lock_guard lock(entries_mutex);
         textures[id] = entry;
-        texture_snapshot_.reset();
+        changed(texture_snapshot_);
     }
     // One descriptor table per draw. Registrations publish a fresh snapshot on
     // the next read; each entry still checks the resource's current generation.
@@ -259,16 +264,38 @@ struct DescriptorPool {
         if (!sampler_snapshot_) sampler_snapshot_ = std::make_shared<const std::vector<ResourceRef<Sampler>>>(samplers);
         return sampler_snapshot_;
     }
-    Sampler* sampler_at(uint32_t id) const {
-        std::lock_guard lock(entries_mutex);
-        return id < samplers.size() ? samplers[id] : nullptr;
-    }
+    Sampler* sampler_at(uint32_t id) const { return found(found_samplers_, samplers, id); }
     void register_sampler(uint32_t id, ResourceRef<Sampler> sampler);
     void register_sampler_builder(uint32_t id, const SamplerDesc& desc);
     void retire_sampler_builders();
 private:
     mutable std::shared_ptr<const std::vector<TexturePoolEntry>> texture_snapshot_;
     mutable std::shared_ptr<const std::vector<ResourceRef<Sampler>>> sampler_snapshot_;
+    template <typename T>
+    struct Found {
+        T entry{};
+        uint64_t revision = 0;
+    };
+    mutable std::vector<Found<TexturePoolEntry>> found_textures_;
+    mutable std::vector<Found<ResourceRef<Sampler>>> found_samplers_;
+    std::atomic<uint64_t> revision_{1};  // registrations
+    template <typename T>
+    T found(std::vector<Found<T>>& known, const std::vector<T>& entries, uint32_t id) const {
+        if (id >= entries.size()) return {};
+        if (known.empty()) known.resize(entries.size());
+        const uint64_t revision = revision_.load(std::memory_order_acquire);
+        if (known[id].revision != revision) {
+            std::lock_guard lock(entries_mutex);
+            known[id] = {entries[id], revision};
+        }
+        return known[id].entry;
+    }
+    // With entries_mutex
+    template <typename T>
+    void changed(std::shared_ptr<T>& snapshot) {
+        snapshot.reset();
+        revision_.fetch_add(1, std::memory_order_release);
+    }
     struct BuilderSampler { Sampler value; ResourceRef<Sampler> ref; };
     std::map<uint32_t, BuilderSampler> builder_samplers;
     mutable std::mutex entries_mutex;
@@ -317,6 +344,9 @@ struct Program {
     uint64_t generation = 0;
 };
 
+inline int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 struct Window {
     void* native_window = nullptr;
     int present_interval = 1;
@@ -329,10 +359,16 @@ struct Window {
     VkResult queue_image(uint32_t index, const VkPresentTimeGOOGLE* when);
     int next_texture = 0;
     uint64_t presented = 0;
+    struct FrameTimes {
+        int64_t begun = 0, input = 0, first_list = 0, handed_over = 0;  // game: last present done, controller read, lists
+        int64_t replay = 0, gpu = 0;                                     // NvnSubmit: first list begun, first work for the GPU
+    } times;  // of the frame being presented (CLOCK_MONOTONIC)
+    bool mailbox = false;  // the swapchain was asked to show the newest frame (mailbox_wanted in window.cpp)
     // nvnWindowSetCrop: la parte de la textura que va a la pantalla (ancho 0: entera). MH Rise dibuja a 1280x720 en
     // texturas de 1920x1080 y recorta.
     VkRect2D crop{};
     bool rebuild = false;
+    bool hdr10 = false;          // the swapchain is HDR10 (hdr.h)
     bool capture_layers = false; // this swapchain was created with transfer source usage
 };
 

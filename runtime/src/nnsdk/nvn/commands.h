@@ -69,6 +69,10 @@ struct SetRenderTargets {
     ResourceRef<Texture> depth;
     TextureViewDesc depth_view;
 };
+// In the command the two largest ones go by pointer, to a copy in the list's own memory: Command is a third the size
+struct RenderTargetsRef {
+    const SetRenderTargets* targets;
+};
 struct ClearColor {
     int index;
     float color[4];
@@ -182,6 +186,9 @@ struct CopyTexture {
     TextureViewDesc dst_view;
     CopyRegion dst_region;
 };
+struct CopyTextureRef {
+    const CopyTexture* copy;
+};
 struct CopyBufferToTexture {
     uint64_t src;
     ResourceRef<Texture> dst;
@@ -225,23 +232,19 @@ struct PatchSize {
 
 }  // namespace cmd
 
-using Command = std::variant<cmd::SetRenderTargets, cmd::ClearColor, cmd::ClearDepthStencil, cmd::Viewport,
+using Command = std::variant<cmd::RenderTargetsRef, cmd::ClearColor, cmd::ClearDepthStencil, cmd::Viewport,
                              cmd::Scissor, cmd::DepthRange, cmd::BindProgram, cmd::BindVertexBuffers,
                              cmd::BindUniformBuffers, cmd::BindStorageBuffer, cmd::BindTexture, cmd::BindSampler,
                              BlendState, ColorState, ChannelMaskState, DepthStencilState, PolygonState,
                              MultisampleState, cmd::BindVertexAttribs, cmd::BindVertexStreams, cmd::SetPools,
-                             cmd::Stencil, cmd::Draw, cmd::Dispatch, cmd::CopyBuffer, cmd::CopyTexture,
+                             cmd::Stencil, cmd::Draw, cmd::Dispatch, cmd::CopyBuffer, cmd::CopyTextureRef,
                              cmd::CopyBufferToTexture, cmd::Barrier, cmd::ReportCounter, cmd::BlendColor,
                              cmd::RenderEnable, cmd::ReportValue, cmd::ClearBuffer, cmd::BindImage, cmd::ClearTexture,
                              cmd::UpdateBuffer, cmd::PrimitiveRestart, cmd::FenceSync, cmd::PolygonOffset, cmd::PatchSize>;
 
 // Las listas se reciclan (cmdbuf.cpp) y vaciarlas no recorre sus ~35k comandos: que siga siendo así.
 static_assert(std::is_trivially_destructible_v<Command> && std::is_trivially_copyable_v<Command>);
-// Las listas cortas no hacen crecer Command (lo fija SetRenderTargets).
-static_assert(sizeof(cmd::BindVertexBuffers) <= sizeof(cmd::SetRenderTargets) &&
-              sizeof(cmd::BindUniformBuffers) <= sizeof(cmd::SetRenderTargets) &&
-              sizeof(cmd::BindVertexAttribs) <= sizeof(cmd::SetRenderTargets) &&
-              sizeof(cmd::BindVertexStreams) <= sizeof(cmd::SetRenderTargets));
+static_assert(sizeof(Command) <= 120);
 
 struct CommandList {
     std::vector<Command> commands;
@@ -303,7 +306,7 @@ void game_tweaks();
 // Copia la textura de la ventana a la imagen del swapchain (la llama window.cpp al presentar).
 // Con FSR 1 (fsr.cpp) si el formato lo permite; si no, un blit lineal.
 PicturePath blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage swapchain_image, VkFormat format, VkExtent2D extent,
-                       VkCommandBuffer cmd);
+                       VkCommandBuffer cmd, VkFramebuffer frame = VK_NULL_HANDLE);
 // Se presentó un frame (window.cpp): las texturas que escribe la CPU se revisan una vez por frame.
 void next_frame();
 // Para la resolución dinámica (window.cpp): la GPU del último frame del juego que ya se leyó (sus timestamps de
@@ -347,6 +350,7 @@ inline void lock_executor(std::unique_lock<std::recursive_mutex>& lock) {
     note_executor_lock_wait(static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
 }
+void forget_memory(const uint8_t* data, size_t size);  // with executor_mutex(), before unmapping it
 void retire_texture_gpu(Texture& t);  // deja la textura sin imagen
 void retire_sampler(VkSampler sampler);
 

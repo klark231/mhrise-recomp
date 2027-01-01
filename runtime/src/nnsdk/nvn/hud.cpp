@@ -6,7 +6,7 @@
 #include <unistd.h>
 
 #include <atomic>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__linux__)
 #include <sys/system_properties.h>
 #endif
 
@@ -23,6 +23,8 @@
 #include "nnsdk/host.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/fsr.h"
+#include "nnsdk/nvn/hdr.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/ini.h"
@@ -98,9 +100,36 @@ constexpr Rgba kGood{80, 210, 110, 255}, kWarn{235, 195, 60, 255}, kBad{235, 80,
 constexpr Rgba kEdge{58, 58, 66, 255}, kText{232, 232, 238, 255}, kOff{74, 74, 84, 255}, kKnob{240, 240, 244, 255};
 constexpr Rgba kDim{150, 150, 160, 255}, kLine{34, 34, 40, 255};
 
+// A colour as the four bytes of a pixel of the swapchain
+using Encode = Rgba (*)(Rgba);
+Rgba encode_rgba(Rgba c) { return c; }
+Rgba encode_bgra(Rgba c) { return {c.b, c.g, c.r, c.a}; }
+Rgba encode_hdr10(Rgba c) {
+    static Rgba last{}, pixel{};  // the HUD is runs of a few colours
+    static float last_white = 0;
+    const float white = fsr::white_nits();
+    if (white == last_white && !memcmp(&c, &last, sizeof c)) return pixel;
+    const float srgb[3] = {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f};
+    float pq[3];
+    hdr::to_hdr10(srgb, white, pq);
+    uint32_t bits = 3u << 30;
+    for (int k = 0; k < 3; k++) bits |= static_cast<uint32_t>(lroundf(pq[k] * 1023)) << (10 * k);
+    memcpy(&pixel, &bits, sizeof pixel);
+    last = c, last_white = white;
+    return pixel;
+}
+Encode encoder(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: return encode_rgba;
+        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: return encode_bgra;
+        case fsr::kHdr10Format: return encode_hdr10;
+        default: return nullptr;
+    }
+}
+
 // Los textos del panel, en español si el sistema está en español y en inglés si no.
 bool spanish() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__linux__)
     char value[PROP_VALUE_MAX] = "";
     if (__system_property_get("persist.sys.locale", value) <= 0) __system_property_get("ro.product.locale", value);
     return value[0] == 'e' && value[1] == 's';
@@ -150,8 +179,8 @@ public:
             std::chrono::steady_clock::now().time_since_epoch()).count();
         gestures(extent, now);
         if (failed_) return;
-        const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
-        if (!bgra && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) return;
+        const Encode encode = encoder(format);
+        if (!encode) return;
         const bool stats = !NVN_FLAG("no_hud_frametime") || !NVN_FLAG("no_hud_cpu") || !NVN_FLAG("no_hud_gpu") || !NVN_FLAG("no_hud_ram") ||
                            !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_shaders");
         if (!hidden_ && stats) {
@@ -160,7 +189,7 @@ public:
                 sample(now);
                 Buffer& b = *uploads.counter;
                 uint32_t bw = 0, bh = 0;
-                draw_stats(reinterpret_cast<Rgba*>(b.data), bgra, &bw, &bh);
+                draw_stats(reinterpret_cast<Rgba*>(b.data), encode, &bw, &bh);
                 VkBufferImageCopy region{};
                 region.bufferRowLength = kStatsW;
                 region.bufferImageHeight = kStatsH;
@@ -171,14 +200,14 @@ public:
             }
         } else if (!hidden_ && extent.width >= kX + kW && extent.height >= kY + kH && reserve(uploads.counter, kW, kH)) {
             Buffer& b = *uploads.counter;
-            draw(reinterpret_cast<Rgba*>(b.data), bgra);
+            draw(reinterpret_cast<Rgba*>(b.data), encode);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.imageOffset = {kX, kY, 0};
             region.imageExtent = {kW, kH, 1};
             overlay_copy(cmd, b, image, region);
         }
-        record_panel(uploads, cmd, image, extent, bgra, now);
+        record_panel(uploads, cmd, image, extent, encode, now);
     }
 
 private:
@@ -330,12 +359,13 @@ private:
         nnsdk::ini::set("tv_mode", on ? "1" : "0");
         NVN_LOG("hud: modo TV al abrir la app: %s\n", on ? "sí" : "no");
     }
-    void record_panel(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool bgra, int64_t now) {
+    void record_panel(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, Encode encode, int64_t now) {
         const uint32_t w = extent.width / 3, h = extent.height;
         if (w < 360 || h < static_cast<uint32_t>(kPanelHeader + kPanelRow)) return;
         const uint32_t visible = static_cast<uint32_t>(panel_shown(now) * w + 0.5f);
         if (!visible) return;
-        if (panel_w_ != w || panel_h_ != h || panel_bgra_ != bgra) panel_dirty_ = true;
+        if (panel_w_ != w || panel_h_ != h || panel_encode_ != encode) panel_dirty_ = true;
+        if (panel_white_ != fsr::white_nits()) panel_dirty_ = true;
         if (hidden_ != panel_drawn_hidden_) panel_dirty_ = true;  // lo apagaron con el fichero, desde fuera
         if (panel_dirty_) {
             // A submitted copy retains its immutable pixels until its own fence signals.
@@ -343,10 +373,11 @@ private:
             if (!reserve(panel_, w, h)) return;
             panel_w_ = w;
             panel_h_ = h;
-            panel_bgra_ = bgra;
+            panel_encode_ = encode;
+            panel_white_ = fsr::white_nits();
             panel_dirty_ = false;
             panel_drawn_hidden_ = hidden_;
-            draw_panel(reinterpret_cast<Rgba*>(panel_->data), bgra);
+            draw_panel(reinterpret_cast<Rgba*>(panel_->data), encode);
         }
         // Asoma por el borde derecho: las `visible` primeras columnas del panel, pegadas al borde.
         VkBufferImageCopy region{};
@@ -360,11 +391,11 @@ private:
     }
     // La cabecera y una fila por ajuste: su nombre y un interruptor (verde con el pomo a la derecha, encendido; gris con el
     // pomo a la izquierda, apagado).
-    void draw_panel(Rgba* px, bool bgra) const {
+    void draw_panel(Rgba* px, Encode encode) const {
         const int w = static_cast<int>(panel_w_), h = static_cast<int>(panel_h_);
         const auto put = [&](int x, int y, Rgba c) {
             if (x < 0 || y < 0 || x >= w || y >= h) return;
-            px[y * w + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
+            px[y * w + x] = encode(c);
         };
         const auto rect = [&](int x0, int y0, int rw, int rh, Rgba c) {
             for (int y = y0; y < y0 + rh; y++)
@@ -541,7 +572,7 @@ private:
         }
     }
     // The box: the FPS (in its colour) and each line that's on. bw, bh: the part of the buffer drawn.
-    void draw_stats(Rgba* px, bool bgra, uint32_t* bw, uint32_t* bh) {
+    void draw_stats(Rgba* px, Encode encode, uint32_t* bw, uint32_t* bh) {
         if (last_real_ - text_at_ > 250000000 || !text_at_) {
             text_at_ = last_real_;
             shown_ = static_cast<int>(reals_.size() + generated_.size());
@@ -600,7 +631,7 @@ private:
         const int h = std::min<int>(kStatsH, n * kStatsLine + 2 * kStatsPad - 6);
         const auto put = [&](int x, int y, Rgba c) {
             if (x < 0 || y < 0 || x >= w || y >= h) return;
-            px[y * static_cast<int>(kStatsW) + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
+            px[y * static_cast<int>(kStatsW) + x] = encode(c);
         };
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++) put(x, y, kBack);
@@ -623,10 +654,10 @@ private:
         *bh = static_cast<uint32_t>(h);
     }
 
-    void draw(Rgba* px, bool bgra) {
+    void draw(Rgba* px, Encode encode) {
         const auto put = [&](int x, int y, Rgba c) {
             if (x < 0 || y < 0 || x >= static_cast<int>(kW) || y >= static_cast<int>(kH)) return;
-            px[y * kW + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
+            px[y * kW + x] = encode(c);
         };
         const auto rect = [&](int x0, int y0, int w, int h, Rgba c) {
             for (int y = y0; y < y0 + h; y++)
@@ -660,7 +691,8 @@ private:
     }
 
     std::shared_ptr<Buffer> panel_;
-    bool panel_bgra_ = false;
+    Encode panel_encode_ = nullptr;
+    float panel_white_ = 0;
     // What the overlay's lines show, read twice a second (sample)
     int64_t sampled_at_ = 0;
     uint64_t cpu_ticks_ = 0;  // the process's user + system time, in clock ticks, at sampled_at_

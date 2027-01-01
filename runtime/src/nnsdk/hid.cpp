@@ -154,6 +154,7 @@ struct NpadState {
 static_assert(sizeof(NpadState) == 0x28);
 
 std::atomic<int64_t> g_sampling{0};
+std::atomic<int64_t> g_input_read_ns{0};
 
 bool handheld_connected() { return nnsdk::host().input != nullptr; }
 
@@ -183,11 +184,13 @@ void fill_state(void* state, NpadIdType id, uint32_t style) {
     out->sampling_number = ++g_sampling;
     NnsdkInput* in = nnsdk::host().input;
     if (style_of(id) != style || !in) return;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now_ns = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+    g_input_read_ns.store(now_ns, std::memory_order_relaxed);
     uint64_t buttons = in->buttons.load();
     if (uint64_t latched = in->latched.load()) {
-        timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        if (int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec < in->latched_until_ns.load())
+        if (now_ns < in->latched_until_ns.load())
             buttons |= latched;
         else
             in->latched.fetch_and(~latched);
@@ -222,6 +225,8 @@ uint32_t make_handle(uint32_t type, NpadIdType id, uint32_t index) { return type
 std::atomic<int> g_assignment[8] = {};
 
 }  // namespace
+
+int64_t nnsdk::last_input_read_ns() { return g_input_read_ns.load(std::memory_order_relaxed); }
 
 namespace nn::hid {
 

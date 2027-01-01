@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "nnsdk/rutas.h"
+#include "nnsdk/steam_textures.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/types.h"
@@ -110,6 +111,7 @@ struct File {
     int fd;
     int mode;
     std::string path;  // DEPURACIÓN: para fs_trace
+    bool pc_textures = false;  // steam_textures.h, without a file (fd -1)
 };
 struct Directory {
     std::vector<DirectoryEntry> entries;
@@ -350,6 +352,15 @@ Result OpenFile(FileHandle* out, const char* path, int mode) {
     if (writing && m.read_only) return kWriteNotPermitted;
     if (writing && !p.empty()) backup(m, p);
     int fd = p.empty() ? -1 : open(p.c_str(), (writing ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+#ifndef __ANDROID__
+    const int open_error = errno;
+    if (fd < 0 && !p.empty() && open_error == ENOENT && nnsdk::steam_textures::serves(path, m.dir, mod_roots())) {
+        log_open(path, true);
+        out->handle = new File{-1, mode, path, true};
+        return ResultSuccess;
+    }
+    errno = open_error;
+#endif
     log_open(path, fd >= 0);
     if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
     out->handle = new File{fd, mode, path};
@@ -357,11 +368,19 @@ Result OpenFile(FileHandle* out, const char* path, int mode) {
 }
 void CloseFile(FileHandle h) {
     auto* f = static_cast<File*>(h.handle);
-    close(f->fd);
+    if (f->fd >= 0) close(f->fd);
     delete f;
 }
 // Los pak de rom: se leen a trozos al azar: pread directo, repetido si el kernel devuelve menos (señal o FUSE).
 Result ReadFile(size_t* out, FileHandle h, int64_t offset, void* buffer, size_t size) {
+#ifndef __ANDROID__
+    if (static_cast<File*>(h.handle)->pc_textures) {
+        const int64_t n = nnsdk::steam_textures::read(offset, buffer, size);
+        if (n < 0) return kTargetNotFound;
+        if (out) *out = n;
+        return ResultSuccess;
+    }
+#endif
     int fd = static_cast<File*>(h.handle)->fd;
     timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -416,6 +435,12 @@ Result FlushFile(FileHandle h) {
     return ResultSuccess;
 }
 Result GetFileSize(int64_t* out, FileHandle h) {
+#ifndef __ANDROID__
+    if (static_cast<File*>(h.handle)->pc_textures) {
+        *out = nnsdk::steam_textures::size();
+        return ResultSuccess;
+    }
+#endif
     struct stat st;
     if (fstat(static_cast<File*>(h.handle)->fd, &st) != 0) return from_errno();
     *out = st.st_size;

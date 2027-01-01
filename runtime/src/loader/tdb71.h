@@ -194,28 +194,22 @@ struct Tdb {
           if (p != name)
             continue;
         }
-        if (arity < 0) {
-          // RETypeDefinition::get_method picks the first concrete overload in
-          // declaration order. Object:call still resolves by name and arity.
-          auto sig = signature_offset(k);
-          auto count = read<uint16_t>(byte_pool, sig);
-          bool generic_definition = false;
-          for (unsigned slot = 0; slot <= count; ++slot) {
-            auto arg = parameter_type(sig, slot);
-            if (this->name(read<uint32_t>(impl(72ull * arg), 0)).find('!') !=
-                std::string_view::npos) {
-              generic_definition = true;
-              break;
-            }
+        // As REFramework's get_method: the first concrete overload in declaration order (with this arity, if asked)
+        auto sig = signature_offset(k);
+        auto count = read<uint16_t>(byte_pool, sig);
+        bool generic_definition = false;
+        for (unsigned slot = 0; slot <= count; ++slot) {
+          auto arg = parameter_type(sig, slot);
+          if (this->name(read<uint32_t>(impl(72ull * arg), 0)).find('!') !=
+              std::string_view::npos) {
+            generic_definition = true;
+            break;
           }
-          if (generic_definition)
-            continue;
-          found = k;
-          break;
         }
-        if (found)
-          throw std::runtime_error("Ambiguous overload: " + name);
+        if (generic_definition)
+          continue;
         found = k;
+        break;
       }
     }
     resolved_methods.emplace(std::move(key), found);

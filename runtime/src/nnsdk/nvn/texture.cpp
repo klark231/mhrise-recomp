@@ -359,7 +359,7 @@ void nvn::DescriptorPool::register_sampler(uint32_t id, ResourceRef<Sampler> sam
     {
         std::lock_guard lock(entries_mutex);
         samplers[id] = sampler;
-        sampler_snapshot_.reset();
+        changed(sampler_snapshot_);
         previous = builder_samplers.extract(id);
     }
     if (previous) {
@@ -382,7 +382,7 @@ void nvn::DescriptorPool::register_sampler_builder(uint32_t id, const SamplerDes
     builder.value.desc = desc;
     builder.ref = g_builder_sampler_slots.insert(&builder.value);
     samplers[id] = builder.ref;
-    sampler_snapshot_.reset();
+    changed(sampler_snapshot_);
 }
 
 void nvn::DescriptorPool::retire_sampler_builders() {
@@ -393,7 +393,7 @@ void nvn::DescriptorPool::retire_sampler_builders() {
         release_sampler(builder.value);
     }
     builder_samplers.clear();
-    sampler_snapshot_.reset();
+    changed(sampler_snapshot_);
 }
 
 extern "C" {

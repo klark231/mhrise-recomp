@@ -1,15 +1,19 @@
 #include "nnsdk/nvn/vk.h"
 
 #include <unistd.h>
+#ifndef __ANDROID__
+#include <SDL3/SDL_vulkan.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <mutex>
 #include <vector>
 
 #include "nnsdk/nvn/driver.h"
+#include "nnsdk/nvn/hdr.h"
 #include "nnsdk/nvn/nvn.h"
+#include "nnsdk/nvn/record_thread.h"
 #include "nnsdk/ini.h"
 
 namespace nvn {
@@ -123,7 +127,13 @@ bool create(VkContext& c, bool system_driver) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "MH Rise port";
     app.apiVersion = VK_API_VERSION_1_1;
+#ifdef __ANDROID__
     std::vector<const char*> instance_ext = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+#else
+    Uint32 surface_count = 0;
+    const char* const* surface_ext = SDL_Vulkan_GetInstanceExtensions(&surface_count);
+    std::vector<const char*> instance_ext(surface_ext, surface_ext + surface_count);
+#endif
     uint32_t available_count = 0;
     vkEnumerateInstanceExtensionProperties(nullptr, &available_count, nullptr);
     std::vector<VkExtensionProperties> available(available_count);
@@ -138,6 +148,8 @@ bool create(VkContext& c, bool system_driver) {
         instance_ext.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
         instance_ext.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
     }
+    if (hdr::wanted() && supports(available, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+        instance_ext.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = static_cast<uint32_t>(instance_ext.size());
@@ -147,6 +159,7 @@ bool create(VkContext& c, bool system_driver) {
         return false;
     }
     driver::load_instance(c.instance);
+    record_thread::install();
 
     uint32_t count = 0;
     vkEnumeratePhysicalDevices(c.instance, &count, nullptr);
@@ -217,6 +230,9 @@ bool create(VkContext& c, bool system_driver) {
         } else if (strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) {
             device_ext.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
             c.push_descriptor = true;
+        } else if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0) {
+            device_ext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+            c.image_format_list = true;
         } else if (strcmp(e.extensionName, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME) == 0) {
             device_ext.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
             draw_indirect_count = true;
@@ -431,7 +447,7 @@ bool create(VkContext& c, bool system_driver) {
     VkResult r = vkCreateDevice(c.gpu, &dci, nullptr, &c.device);
     if (r != VK_SUCCESS && device_ext.size() > 1) {  // sin las opcionales, antes que no arrancar
         NVN_LOG("vkCreateDevice con extensiones opcionales: %s; sin ellas\n", vk_result_name(r));
-        c.store_op_none = c.load_op_none = c.display_timing = c.push_descriptor = c.present_fences = false;
+        c.store_op_none = c.load_op_none = c.display_timing = c.push_descriptor = c.present_fences = c.image_format_list = false;
         c.vertex_input_dynamic_state = c.extended_dynamic_state = false;
         c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = false;
         float16.shaderFloat16 = VK_FALSE;
@@ -448,9 +464,10 @@ bool create(VkContext& c, bool system_driver) {
     driver::check();
     c.shader_float16 = float16.shaderFloat16;
     if (draw_indirect_count) {
-        c.draw_indexed_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(
-            vkGetDeviceProcAddr(c.device, "vkCmdDrawIndexedIndirectCountKHR"));
-        c.draw_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(c.device, "vkCmdDrawIndirectCountKHR"));
+        c.draw_indexed_indirect_count = record_thread::draw_indexed_indirect_count(
+            reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(vkGetDeviceProcAddr(c.device, "vkCmdDrawIndexedIndirectCountKHR")));
+        c.draw_indirect_count = record_thread::draw_indirect_count(
+            reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(c.device, "vkCmdDrawIndirectCountKHR")));
     }
     if (const char* probe = getenv("NIER_SONDA_MEMORIA"); probe && *probe) probe_limits(c);
     return true;
@@ -459,11 +476,9 @@ bool create(VkContext& c, bool system_driver) {
 }  // namespace
 
 VkContext* vk() {
-    static VkContext context;
-    static bool ok = false;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        ok = create(context, false);
+    static VkContext* const created = []() -> VkContext* {
+        static VkContext context;
+        bool ok = create(context, false);
         if (!ok && driver::custom()) {  // con el driver del usuario no arrancó: el del sistema, en este mismo arranque
             driver::give_up("could not create the instance, GPU or device");
             if (context.device) vkDestroyDevice(context.device, nullptr);
@@ -471,8 +486,9 @@ VkContext* vk() {
             context = VkContext{};
             ok = create(context, true);
         }
-    });
-    return ok ? &context : nullptr;
+        return ok ? &context : nullptr;
+    }();
+    return created;
 }
 
 }  // namespace nvn

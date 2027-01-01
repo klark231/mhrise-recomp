@@ -9,6 +9,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/activity.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/late_input.h"
 #include "nnsdk/nvn/nvn.h"
 
 namespace {
@@ -119,9 +120,13 @@ int nvnSyncWait(const void* sync, uint64_t timeout_ns) {
         });
         return status;
     };
-    if (nvn::wait_submit(s.submit, 0)) return result(kSyncAlreadySignaled);
+    if (nvn::wait_submit(s.submit, 0)) {
+        nvn::late_input::frame_sync_done(false);
+        return result(kSyncAlreadySignaled);
+    }
     const auto start = std::chrono::steady_clock::now();
     const bool ok = nvn::wait_submit(s.submit, timeout_ns);
+    if (ok) nvn::late_input::frame_sync_done(true);
     count_wait((std::chrono::steady_clock::now() - start).count(), !ok, timeout_ns);
     return result(ok ? kSyncConditionSatisfied : kSyncTimeoutExpired);
 }

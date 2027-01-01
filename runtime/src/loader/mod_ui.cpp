@@ -5,23 +5,33 @@
 #include "loader/application_lua.h"
 #include "loader/lua_data.h"
 #include <algorithm>
+#ifdef __ANDROID__
 #include <GLES3/gl3.h>
 #include <android/imagedecoder.h>
+#include <backends/imgui_impl_opengl3.h>
+#include <jni.h>
+#else
+#include "loader/settings_ui.h"
+#include "nnsdk/host.h"
+#include "nnsdk/nvn/hdr.h"
+#include <backends/imgui_impl_vulkan.h>
+#include <SDL3/SDL_vulkan.h>
+#include <fontconfig/fontconfig.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <unordered_map>
+#include <utility>
 #include <android/log.h>
 #include <atomic>
 #include <cfloat>
-#include <backends/imgui_impl_opengl3.h>
 #include <chrono>
 #include <cstdio>
 #include <imgui.h>
 #include <imgui_internal.h>
-#include <jni.h>
 #include <lua.hpp>
 #include <memory>
 #include <mutex>
@@ -111,7 +121,7 @@ enum Widget {
   SetItemDefaultFocus, ScrollX, ScrollY, SetScrollX, SetScrollY, ScrollMaxX, ScrollMaxY, SetScrollHereX,
   SetScrollHereY, SetScrollFromPosX, SetScrollFromPosY, BeginTable, EndTable, TableNextRow, TableNextColumn,
   TableSetColumnIndex, TableSetupColumn, TableSetupScrollFreeze, TableHeadersRow, TableHeader,
-  TableColumnCount, TableColumnIndex, TableRowIndex, TableColumnName, TableColumnFlags, TableSetBgColor,
+  TableColumnCount, TableColumnIndex, TableRowIndex, TableColumnName, TableColumnFlags, TableSortSpecs, TableSetBgColor,
   SetClipboard, GetClipboard, PushFontSize, PopFontSize
 };
 ImVec2 vec2(lua_State *L, int index) {
@@ -162,11 +172,39 @@ bool key_state(lua_State *L, int which) {
     return false;
   return which == 0 ? ImGui::IsKeyDown(key) : which == 1 ? ImGui::IsKeyPressed(key) : ImGui::IsKeyReleased(key);
 }
+float ui_scale = 1;
 int more_widgets(lua_State *L, Widget kind);
+int get_specs(lua_State *L) {
+  lua_getfield(L, 1, "specs");
+  return 1;
+}
+// The changed sort order is handed over once, as the script clears specs_dirty after using it
+int push_sort_specs(lua_State *L) {
+  ImGuiTableSortSpecs *sort = ImGui::TableGetSortSpecs();
+  if (!sort)
+    return 0;
+  lua_newtable(L);
+  lua_pushboolean(L, sort->SpecsDirty);
+  lua_setfield(L, -2, "specs_dirty");
+  sort->SpecsDirty = false;
+  lua_createtable(L, sort->SpecsCount, 0);
+  for (int i = 0; i < sort->SpecsCount; ++i) {
+    lua_newtable(L);
+    lua_pushinteger(L, sort->Specs[i].ColumnIndex);
+    lua_setfield(L, -2, "column_index");
+    lua_pushinteger(L, sort->Specs[i].SortDirection);
+    lua_setfield(L, -2, "sort_direction");
+    lua_rawseti(L, -2, i + 1);
+  }
+  lua_setfield(L, -2, "specs");
+  lua_pushcfunction(L, get_specs);
+  lua_setfield(L, -2, "get_specs");
+  return 1;
+}
 int widget(lua_State *L) {
-  if (!drawing)
-    return luaL_error(L, "imgui requires an active on_frame or on_draw_ui callback");
   auto kind = static_cast<Widget>(lua_tointeger(L, lua_upvalueindex(1)));
+  if (!drawing && kind != LoadFont && kind != DefaultFontSize)  // (scripts load their fonts as they start)
+    return luaL_error(L, "imgui requires an active on_frame or on_draw_ui callback");
   auto end = [&](Scope scope) {
     if (scopes.empty() || scopes.back() != scope)
       return luaL_error(L, "ImGui scope closed out of order");
@@ -596,7 +634,7 @@ int more_widgets(lua_State *L, Widget kind) {
   case PushFontSize:
   case PopFontSize:
     return 0;
-  case DefaultFontSize: return push_number(ImGui::GetFontSize());
+  case DefaultFontSize: return push_number(18 * ui_scale);
   case GetMouse: return push_vec2(ImGui::GetMousePos());
   case ProgressBar:
     ImGui::ProgressBar(luaL_checknumber(L, 1), lua_isnoneornil(L, 2) ? ImVec2{-FLT_MIN, 0} : vec2(L, 2),
@@ -720,6 +758,7 @@ int more_widgets(lua_State *L, Widget kind) {
   case TableColumnCount: lua_pushinteger(L, ImGui::TableGetColumnCount()); return 1;
   case TableColumnIndex: lua_pushinteger(L, ImGui::TableGetColumnIndex()); return 1;
   case TableRowIndex: lua_pushinteger(L, ImGui::TableGetRowIndex()); return 1;
+  case TableSortSpecs: return push_sort_specs(L);
   case TableColumnName: lua_pushstring(L, ImGui::TableGetColumnName(luaL_optinteger(L, 1, -1))); return 1;
   case TableColumnFlags: lua_pushinteger(L, ImGui::TableGetColumnFlags(luaL_optinteger(L, 1, -1))); return 1;
   case TableSetBgColor:
@@ -736,7 +775,7 @@ int more_widgets(lua_State *L, Widget kind) {
   }
 }
 std::unique_ptr<ModFontGlyphs> glyphs;
-GLint max_texture_size = 0;
+int max_texture_size = 0;
 std::chrono::steady_clock::time_point last;
 
 // The settings menu's look (SettingsMenu.java: PANEL, ROW, EDGE, GOLD, CREAM, DIM, RED, GREEN): dark wine panels with a
@@ -815,7 +854,6 @@ void restyle(float scale) {
   st.ScaleAllSizes(scale);
   ImGui::GetIO().FontGlobalScale = font_scale > 0 ? scale / font_scale : scale * 18 / 13;  // (its font is 13 px)
 }
-float ui_scale = 1;
 std::mutex errors_mutex;
 std::vector<std::string> errors;  // (newest last, each once)
 bool place_again = true;
@@ -909,7 +947,7 @@ float num(lua_State *L, int i) { return static_cast<float>(luaL_checknumber(L, i
 struct D2dImage {
   int w = 0, h = 0;
   std::vector<uint8_t> rgba;
-  GLuint tex = 0;  // made on the overlay's thread (0: not yet, or its GL context went away)
+  unsigned tex = 0;  // made on the overlay's thread (0: not yet, or its GL context went away)
 };
 std::vector<std::unique_ptr<D2dImage>> d2d_images;          // (kept for the session: a mod makes a few)
 std::unordered_map<uintptr_t, D2dImage *> d2d_image_ids;    // the ids draw commands carry until the GL thread swaps them
@@ -918,6 +956,7 @@ char d2d_image_key, d2d_font_key;
 
 ImTextureID texture_id(uintptr_t v) { return (ImTextureID)v; }
 
+#ifdef __ANDROID__
 bool decode_image(const std::filesystem::path &path, D2dImage &out) {
   int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
@@ -942,6 +981,12 @@ bool decode_image(const std::filesystem::path &path, D2dImage &out) {
   close(fd);
   return ok;
 }
+#else
+bool decode_image(const std::filesystem::path &path, D2dImage &) {
+  mod_lua::script_error(path.filename().string() + ": d2d images aren't drawn on Linux yet");
+  return false;
+}
+#endif
 
 // d2d.Image.new(file): reframework/images/<file> of the first root that has it (as the plugin: nil when there's none)
 int d2d_image_new(lua_State *L) {
@@ -1219,6 +1264,7 @@ void open_d2d(lua_State *L) {
                    "end");
 }
 
+#ifdef __ANDROID__
 // On the overlay's thread, before drawing: textures for the images this frame uses, and their ids in the commands
 void bind_d2d_images(ImDrawData *data) {
   if (d2d_image_ids.empty()) return;
@@ -1239,6 +1285,50 @@ void bind_d2d_images(ImDrawData *data) {
       }
       cmd.TextureId = texture_id(image.tex);
     }
+}
+#else
+// The thread that presents draws copies of the finished frames: it holds the renderer's locks, which a call of a script
+// (under lua_mutex) can need, so it never waits for that one.
+std::mutex frame_mutex;
+ImDrawData frame;
+std::atomic<bool> frame_drawn = false;
+bool frame_hdr10 = false;  // `frame`'s colours are already the swapchain's
+bool fonts_rebuilt = false, fonts_stale = false;  // the atlas changed; the texture on the GPU is behind `frame`'s
+
+void clear_frame() {
+  for (ImDrawList *list : frame.CmdLists) IM_DELETE(list);
+  frame.Clear();
+}
+void publish_frame() {
+  std::lock_guard lock(frame_mutex);
+  clear_frame();
+  frame = *ImGui::GetDrawData();
+  frame_hdr10 = false;
+  for (ImDrawList *&list : frame.CmdLists) list = list->CloneOutput();
+  fonts_stale |= fonts_rebuilt;
+  fonts_rebuilt = false;
+  frame_drawn = frame.TotalVtxCount > 0;
+}
+void frame_to_hdr10(float white_nits) {
+  ImU32 last = 0, encoded = 0;
+  for (ImDrawList *list : frame.CmdLists)
+    for (ImDrawVert &vertex : list->VtxBuffer) {
+      if (vertex.col != last) {
+        last = vertex.col;
+        ImVec4 color = ImGui::ColorConvertU32ToFloat4(last);
+        const float srgb[3] = {color.x, color.y, color.z};
+        nvn::hdr::to_hdr10(srgb, white_nits, &color.x);
+        encoded = ImGui::ColorConvertFloat4ToU32(color);
+      }
+      vertex.col = encoded;
+    }
+}
+#endif
+ModFontGlyphs::Update expand_fonts() {
+  auto update = glyphs->update(*ImGui::GetIO().Fonts, max_texture_size);
+  if (update != ModFontGlyphs::Update::Unchanged && update != ModFontGlyphs::Update::Built)
+    __android_log_write(ANDROID_LOG_ERROR, "RiseLua", "Could not expand MOD font atlas");
+  return update;
 }
 } // namespace
 void mod_lua::script_error(const std::string &message) {
@@ -1300,6 +1390,13 @@ void mod_lua::service_ui_frame() {
   auto &io = ImGui::GetIO();
   io.DeltaTime = std::max(0.0001f, std::chrono::duration<float>(now - last).count());
   last = now;
+#ifndef __ANDROID__
+  if (glyphs) {
+    std::lock_guard lock(frame_mutex);
+    fonts_rebuilt |= expand_fonts() != ModFontGlyphs::Update::Unchanged;
+    if (!io.Fonts->IsBuilt()) return;
+  }
+#endif
   ImGui::NewFrame();
   drawing = true;
   if (visible) {
@@ -1324,6 +1421,9 @@ void mod_lua::service_ui_frame() {
     ImGui::PopStyleColor();
     sections_drawn = 0;
     if (shown) {
+#ifndef __ANDROID__
+      draw_settings();
+#endif
       draw_errors();
       draw_ui();
       content_height = ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + ImGui::GetStyle().WindowPadding.y;
@@ -1333,14 +1433,56 @@ void mod_lua::service_ui_frame() {
     if (!open) visible = false;
   }
   draw_frame();
+#ifndef __ANDROID__
+  // Scripts' own windows open over it and take the controller: the frame after, it goes above them
+  static int frames_open = 0;
+  frames_open = visible ? frames_open + 1 : 0;
+  if (frames_open == 2)
+    if (auto *win = ImGui::FindWindowByName("###MOD UI")) {
+      ImGui::BringWindowToDisplayFront(win);
+      ImGui::FocusWindow(win);
+    }
+#endif
   drawing = false;
   ImGui::Render();
   bool geometry = ImGui::GetDrawData()->TotalVtxCount > 0;
   if (geometry || had_geometry) needs_render = true;
   had_geometry = geometry;
+#ifndef __ANDROID__
+  publish_frame();
+#endif
+}
+using Constants = std::initializer_list<std::pair<const char *, int>>;
+static void set_constants(lua_State *L, const char *name, Constants values) {
+  lua_newtable(L);
+  for (auto [key, value] : values) {
+    lua_pushinteger(L, value);
+    lua_setfield(L, -2, key);
+  }
+  lua_setfield(L, -2, name);
 }
 void mod_lua::open_imgui(lua_State *L) {
   lua_newtable(L);
+#define TABLE(name) {#name, ImGuiTableFlags_##name}
+  set_constants(L, "TableFlags",
+                {TABLE(None), TABLE(Resizable), TABLE(Reorderable), TABLE(Hideable), TABLE(Sortable),
+                 TABLE(NoSavedSettings), TABLE(ContextMenuInBody), TABLE(RowBg), TABLE(BordersInnerH),
+                 TABLE(BordersOuterH), TABLE(BordersInnerV), TABLE(BordersOuterV), TABLE(BordersH), TABLE(BordersV),
+                 TABLE(BordersInner), TABLE(BordersOuter), TABLE(Borders), TABLE(NoBordersInBody),
+                 TABLE(NoBordersInBodyUntilResize), TABLE(SizingFixedFit), TABLE(SizingFixedSame),
+                 TABLE(SizingStretchProp), TABLE(SizingStretchSame), TABLE(NoHostExtendX), TABLE(NoHostExtendY),
+                 TABLE(NoKeepColumnsVisible), TABLE(PreciseWidths), TABLE(NoClip), TABLE(PadOuterX),
+                 TABLE(NoPadOuterX), TABLE(NoPadInnerX), TABLE(ScrollX), TABLE(ScrollY), TABLE(SortMulti),
+                 TABLE(SortTristate)});
+#undef TABLE
+#define COLUMN(name) {#name, ImGuiTableColumnFlags_##name}
+  set_constants(L, "ColumnFlags",
+                {COLUMN(None), COLUMN(DefaultHide), COLUMN(DefaultSort), COLUMN(WidthStretch), COLUMN(WidthFixed),
+                 COLUMN(NoResize), COLUMN(NoReorder), COLUMN(NoHide), COLUMN(NoClip), COLUMN(NoSort),
+                 COLUMN(NoSortAscending), COLUMN(NoSortDescending), COLUMN(NoHeaderWidth),
+                 COLUMN(PreferSortAscending), COLUMN(PreferSortDescending), COLUMN(IndentEnable),
+                 COLUMN(IndentDisable), COLUMN(IsEnabled), COLUMN(IsVisible), COLUMN(IsSorted), COLUMN(IsHovered)});
+#undef COLUMN
   for (auto [name, kind] : {std::pair{"text", Text},
                             {"text_colored", TextColored},
                             {"same_line", SameLine},
@@ -1414,7 +1556,7 @@ void mod_lua::open_imgui(lua_State *L) {
                             {"table_headers_row", TableHeadersRow}, {"table_header", TableHeader},
                             {"table_get_column_count", TableColumnCount}, {"table_get_column_index", TableColumnIndex},
                             {"table_get_row_index", TableRowIndex}, {"table_get_column_name", TableColumnName},
-                            {"table_get_column_flags", TableColumnFlags}, {"table_set_bg_color", TableSetBgColor},
+                            {"table_get_column_flags", TableColumnFlags}, {"table_get_sort_specs", TableSortSpecs}, {"table_set_bg_color", TableSetBgColor},
                             {"set_clipboard", SetClipboard}, {"get_clipboard", GetClipboard},
                             {"push_font_size", PushFontSize}, {"pop_font_size", PopFontSize}}) {
     lua_pushinteger(L, kind);
@@ -1435,22 +1577,41 @@ void mod_lua::open_imgui(lua_State *L) {
   lua_setglobal(L, "draw");
   open_d2d(L);
 }
-extern "C" JNIEXPORT void JNICALL
-Java_io_github_iamwilmar_mhriseport_ModUi_nativeCreate(JNIEnv *, jclass,
-                                                       jfloat scale) {
-  std::lock_guard lock(mod_lua::lua_mutex());
+static std::string system_font([[maybe_unused]] int &face) {
+#ifdef __ANDROID__
+  return "/system/fonts/NotoSansCJK-Regular.ttc";
+#else
+  std::string file;
+  FcPattern *wanted = FcNameParse(reinterpret_cast<const FcChar8 *>("Noto Sans CJK JP:regular"));
+  FcConfigSubstitute(nullptr, wanted, FcMatchPattern);
+  FcDefaultSubstitute(wanted);
+  FcResult result;
+  FcPattern *found = FcFontMatch(nullptr, wanted, &result);
+  FcChar8 *path = nullptr;
+  if (found && FcPatternGetString(found, FC_FILE, 0, &path) == FcResultMatch) {
+    file = reinterpret_cast<const char *>(path);
+    FcPatternGetInteger(found, FC_INDEX, 0, &face);
+  }
+  if (found) FcPatternDestroy(found);
+  FcPatternDestroy(wanted);
+  return file;
+#endif
+}
+// The context and its font, under lua_mutex; the renderer is each system's own
+static bool create_ui(float scale) {
   ui = ImGui::CreateContext();
   ImGui::SetCurrentContext(ui);
   auto &io = ImGui::GetIO();
   io.IniFilename = nullptr;
   ui_scale = scale;
   // (18 at 1: between the settings menu's 16 sp rows and its titles, since this text is denser)
-  const char *font = "/system/fonts/NotoSansCJK-Regular.ttc";
+  ImFontConfig config;
+  const std::string font = system_font(config.FontNo);
   font_scale = 0;
-  if (auto f = fopen(font, "rb")) {
+  if (auto f = fopen(font.c_str(), "rb")) {
     fclose(f);
     glyphs = std::make_unique<ModFontGlyphs>(*io.Fonts);
-    if (io.Fonts->AddFontFromFileTTF(font, 18 * scale, nullptr, glyphs->ranges())) {
+    if (io.Fonts->AddFontFromFileTTF(font.c_str(), 18 * scale, &config, glyphs->ranges())) {
       io.UserData = glyphs.get();
       font_scale = scale;
     } else
@@ -1469,14 +1630,46 @@ Java_io_github_iamwilmar_mhriseport_ModUi_nativeCreate(JNIEnv *, jclass,
     if (!io.Fonts->Build()) {
       ImGui::DestroyContext(ui);
       ui = nullptr;
-      return;
+      return false;
     }
   }
   restyle(scale);
+  last = std::chrono::steady_clock::now();
+  return true;
+}
+static void scale_ui(float scale) {
+  if (!ui || scale <= 0 || scale == ui_scale) return;
+  ui_scale = scale;
+  place_again = true;
+  restyle(scale);
+  needs_render = true;
+}
+static bool window_at(float x, float y) {
+  if (!ui || ui->FrameCount == 0) return false;
+  ImGui::SetCurrentContext(ui);
+  ImGuiWindow *window = nullptr;
+  // Hit-test the new contact, independently of any window another finger is moving.
+  ImGui::FindHoveredWindowEx({x, y}, true, &window, nullptr);
+  return window && window->Active && !window->IsFallbackWindow;
+}
+static void touch_ui(float x, float y, bool down) {
+  if (!ui)
+    return;
+  ImGui::SetCurrentContext(ui);
+  auto &io = ImGui::GetIO();
+  io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+  io.AddMousePosEvent(x, y);
+  io.AddMouseButtonEvent(0, down);
+}
+#ifdef __ANDROID__
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_iamwilmar_mhriseport_ModUi_nativeCreate(JNIEnv *, jclass,
+                                                       jfloat scale) {
+  std::lock_guard lock(mod_lua::lua_mutex());
+  if (!create_ui(scale)) return;
   ImGui_ImplOpenGL3_Init("#version 300 es");
   ImGui_ImplOpenGL3_NewFrame();
   glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
-  last = std::chrono::steady_clock::now();
   needs_render = true;
   had_geometry = false;
 }
@@ -1490,11 +1683,7 @@ Java_io_github_iamwilmar_mhriseport_ModUi_nativeOpacity(JNIEnv *, jclass, jfloat
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativeScale(JNIEnv *, jclass, jfloat scale) {
   std::lock_guard lock(mod_lua::lua_mutex());
-  if (!ui || scale <= 0 || scale == ui_scale) return;
-  ui_scale = scale;
-  place_again = true;
-  restyle(scale);
-  needs_render = true;
+  scale_ui(scale);
 }
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativeSize(JNIEnv *, jclass, jint w, jint h) {
@@ -1532,10 +1721,8 @@ Java_io_github_iamwilmar_mhriseport_ModUi_nativeFrame(JNIEnv *, jclass, jint w,
   }
   if (glyphs) {
     if (!io.Fonts->IsBuilt()) return 0;
-    auto update = glyphs->update(*io.Fonts, max_texture_size);
+    auto update = expand_fonts();
     if (update != ModFontGlyphs::Update::Unchanged) {
-      if (update != ModFontGlyphs::Update::Built)
-        __android_log_write(ANDROID_LOG_ERROR, "RiseLua", "Could not expand MOD font atlas");
       if (update == ModFontGlyphs::Update::Failed) return 0;
       ImGui_ImplOpenGL3_DestroyFontsTexture();
       ImGui_ImplOpenGL3_CreateFontsTexture();
@@ -1546,25 +1733,14 @@ Java_io_github_iamwilmar_mhriseport_ModUi_nativeFrame(JNIEnv *, jclass, jint w,
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativeWindowAt(JNIEnv *, jclass, jfloat x, jfloat y) {
   std::lock_guard lock(mod_lua::lua_mutex());
-  if (!ui || ui->FrameCount == 0) return false;
-  ImGui::SetCurrentContext(ui);
-  ImGuiWindow *window = nullptr;
-  // Hit-test the new contact, independently of any window another finger is moving.
-  ImGui::FindHoveredWindowEx({x, y}, true, &window, nullptr);
-  return window && window->Active && !window->IsFallbackWindow;
+  return window_at(x, y);
 }
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativeTouch(JNIEnv *, jclass,
                                                       jfloat x, jfloat y,
                                                       jboolean down) {
   std::lock_guard lock(mod_lua::lua_mutex());
-  if (!ui)
-    return;
-  ImGui::SetCurrentContext(ui);
-  auto &io = ImGui::GetIO();
-  io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-  io.AddMousePosEvent(x, y);
-  io.AddMouseButtonEvent(0, down);
+  touch_ui(x, y, down);
 }
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativeChar(JNIEnv *, jclass,
@@ -1593,3 +1769,77 @@ Java_io_github_iamwilmar_mhriseport_ModUi_nativeClose(JNIEnv *, jclass) {
   ui = nullptr;
   needs_render = false;
 }
+#else
+bool mod_lua::start_ui(float scale) {
+  std::lock_guard lock(lua_mutex());
+  max_texture_size = 16384;
+  if (!create_ui(scale)) return false;
+  auto &io = ImGui::GetIO();
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+  io.ConfigNavSwapGamepadButtons = true;  // the right button accepts, as in the game
+  io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+  fonts_stale = true;
+  return true;
+}
+void mod_lua::resize_ui(float w, float h) {
+  std::lock_guard lock(lua_mutex());
+  if (!ui) return;
+  ImGui::GetIO().DisplaySize = {w, h};
+  scale_ui(h / 720);
+}
+void mod_lua::show_ui(bool open) { visible = open; }
+bool mod_lua::ui_window_at(float x, float y) {
+  std::lock_guard lock(lua_mutex());
+  return window_at(x, y);
+}
+void mod_lua::ui_touch(float x, float y, bool down) {
+  std::lock_guard lock(lua_mutex());
+  touch_ui(x, y, down);
+}
+void mod_lua::ui_key(int key, bool down) {
+  std::lock_guard lock(lua_mutex());
+  if (ui) ImGui::GetIO().AddKeyEvent(static_cast<ImGuiKey>(key), down);
+}
+bool mod_lua::overlay_pending() {
+  static bool was_visible = false;  // (one more frame after closing, without the window)
+  if (const bool now = visible; std::exchange(was_visible, now) || now) {
+    std::lock_guard lock(lua_mutex());
+    if (!app_entries_installed()) service_ui_frame();  // (before the first village or quest, BeginRendering isn't ours)
+  }
+  return frame_drawn;
+}
+void mod_lua::draw_overlay(const NnsdkOverlayFrame &target) {
+  std::lock_guard lock(frame_mutex);
+  auto &io = ImGui::GetIO();
+  if (!io.BackendRendererUserData) {
+    static const auto loader = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+    ImGui_ImplVulkan_LoadFunctions(
+        VK_API_VERSION_1_1,
+        [](const char *name, void *instance) { return loader(static_cast<VkInstance>(instance), name); }, target.instance);
+    ImGui_ImplVulkan_InitInfo info{};
+    info.ApiVersion = VK_API_VERSION_1_1;
+    info.Instance = target.instance;
+    info.PhysicalDevice = target.gpu;
+    info.Device = target.device;
+    info.QueueFamily = target.queue_family;
+    info.Queue = target.queue;
+    info.RenderPass = target.render_pass;
+    info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE;
+    info.MinImageCount = 2;
+    info.ImageCount = 8;  // the frames in flight, with the generated ones
+    info.CheckVkResultFn = [](VkResult r) {
+      if (r != VK_SUCCESS) __android_log_print(ANDROID_LOG_ERROR, "RiseLua", "MOD UI: Vulkan error %d", r);
+    };
+    ImGui_ImplVulkan_Init(&info);
+  }
+  static ImTextureID font_texture{};  // the one on the GPU: the atlas's own id is cleared while it is rebuilt
+  if (std::exchange(fonts_stale, false)) {
+    ImGui_ImplVulkan_CreateFontsTexture();
+    font_texture = io.Fonts->TexID;
+  }
+  for (ImDrawList *list : frame.CmdLists)
+    for (ImDrawCmd &cmd : list->CmdBuffer) cmd.TextureId = font_texture;  // (the only texture there is here)
+  if (target.hdr_white_nits > 0 && !std::exchange(frame_hdr10, true)) frame_to_hdr10(target.hdr_white_nits);
+  ImGui_ImplVulkan_RenderDrawData(&frame, target.commands);
+}
+#endif

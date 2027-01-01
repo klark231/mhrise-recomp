@@ -32,6 +32,10 @@ struct NnsdkInput {
 struct NnsdkWindow {
     std::atomic<void*> window{nullptr};
     std::atomic<uint32_t> serial{0}, done{0};
+    // Its size in pixels, x low and y high: Linux only, where the same window can
+    // change size (a new serial too) and a Wayland surface doesn't say it.
+    std::atomic<uint64_t> size{0};
+    std::atomic<float> refresh_hz{0};  // its display's, Linux only (0: not known)
 };
 
 // El teclado de la consola (nn::swkbd): nnsdk rellena la petición, le da un serial nuevo y llama a ask_text; la app lo
@@ -47,6 +51,19 @@ struct NnsdkText {
     int32_t result = 0;  // 1 aceptado, 0 cancelado, -1 no hay cuadro (la actividad no lo tiene): se sigue sin él
     char16_t text[501] = {};
     int32_t length = 0;
+};
+
+// What the loader's overlay draws with (Linux, where it goes on the swapchain's own images): Vulkan handles, inside a
+// render pass already begun.
+struct NnsdkOverlayFrame {
+    struct VkInstance_T* instance;
+    struct VkPhysicalDevice_T* gpu;
+    struct VkDevice_T* device;
+    struct VkQueue_T* queue;
+    uint32_t queue_family;
+    struct VkRenderPass_T* render_pass;
+    struct VkCommandBuffer_T* commands;
+    float hdr_white_nits;  // the swapchain is HDR10, with this light for white (0: it is sRGB)
 };
 
 struct NnsdkHost {
@@ -79,6 +96,9 @@ struct NnsdkHost {
     // El teclado (NnsdkText); nullptr en la terminal: nombre.txt o "Flip", como antes.
     NnsdkText* text_input;
     void (*ask_text)(NnsdkText*);
+    // The MOD UI, from the thread that presents (nullptr on Android, where it has a window of its own)
+    bool (*overlay_pending)();
+    void (*draw_overlay)(const NnsdkOverlayFrame&);
 };
 
 extern "C" void nnsdk_attach(const NnsdkHost* host);

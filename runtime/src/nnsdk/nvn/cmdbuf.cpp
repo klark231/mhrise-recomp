@@ -311,7 +311,8 @@ void nvnCommandBufferSetRenderTargets(void* cmd, int count, void* const* colors,
         }
         NVN_LOG("SetRenderTargets %d:%s depth %p->%s\n", count, s.c_str(), depth, c.depth ? "ok" : "NULO");
     }
-    record(cmd, c);
+    if (CommandList* list = recording(cmd))
+        add(*list, cmd::RenderTargetsRef{new (list->inline_data(sizeof c)) cmd::SetRenderTargets(c)});
 }
 void nvnCommandBufferClearColor(void* cmd, int index, const float* color, int mask) {
     cmd::ClearColor c{index, {}, mask};
@@ -512,8 +513,11 @@ void nvnCommandBufferCopyBufferToBuffer(void* cmd, uint64_t src, uint64_t dst, s
 }
 void nvnCommandBufferCopyTextureToTexture(void* cmd, const void* src, const void* src_view, const CopyRegion* src_region,
                                           const void* dst, const void* dst_view, const CopyRegion* dst_region, int) {
-    record(cmd, cmd::CopyTexture{g_textures.reference(src), view_of(src_view), *src_region, g_textures.reference(dst),
-                                 view_of(dst_view), *dst_region});
+    CommandList* list = recording(cmd);
+    if (!list) return;
+    add(*list, cmd::CopyTextureRef{new (list->inline_data(sizeof(cmd::CopyTexture))) cmd::CopyTexture{
+                   g_textures.reference(src), view_of(src_view), *src_region, g_textures.reference(dst), view_of(dst_view),
+                   *dst_region}});
 }
 void nvnCommandBufferCopyBufferToTexture(void* cmd, uint64_t src, const void* dst, const void* dst_view,
                                          const CopyRegion* region, int) {

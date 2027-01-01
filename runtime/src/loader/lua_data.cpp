@@ -162,7 +162,12 @@ int process(lua_State *L) {
         for (auto &entry : fs::recursive_directory_iterator(dir))
           if (entry.is_regular_file()) {
             auto name = entry.path().lexically_relative(dir).generic_string();
-            if (std::regex_match(name, pattern))
+            // PC scripts expect backslashes, in their pattern and in the result
+            auto pc_name = name;
+            std::replace(pc_name.begin(), pc_name.end(), '/', '\\');
+            if (std::regex_match(pc_name, pattern))
+              found.insert(std::move(pc_name));
+            else if (std::regex_match(name, pattern))
               found.insert(std::move(name));
           }
       }

@@ -18,7 +18,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#ifdef __ANDROID__
 #include <jni.h>
+#endif
 #include <lua.hpp>
 #include <memory>
 #include <mutex>
@@ -328,22 +330,19 @@ int find_type(lua_State *L) {
   return lua_error(L);
 }
 
-// Switch 16.0.1 main. Verified on-device against the live TDB and the managed
-// vtable entries for PlayerManager.awake/start/onDestroy/update.
-constexpr size_t update_rva = 0x5b79bbc, instance_rva = 0x2629f0,
-                 find_rva = 0x2b9b9c;
 constexpr size_t update_method = 225661, instance_method = 222817,
                  find_method = 225669;
 struct PlayerProbe {
   const Module &main;
+  const GameAddresses &addresses;
   Tdb tdb;
   fs::path script, request;
   uint32_t manager_id, player_id;
   std::atomic<unsigned> pending{
       0}; // bit 0: player probe; bit 1: yun data probe
 
-  PlayerProbe(const Module &m, const fs::path &dir)
-      : main(m), tdb(m), script(dir / "player_probe.lua"),
+  PlayerProbe(const Module &m, const GameAddresses &a, const fs::path &dir)
+      : main(m), addresses(a), tdb(m), script(dir / "player_probe.lua"),
         request(dir / "player.request"),
         manager_id(tdb.find("snow.player.PlayerManager")),
         player_id(tdb.find("snow.player.PlayerBase")) {
@@ -386,10 +385,10 @@ struct PlayerProbe {
   }
   void validate_live_methods() const {
     const auto anchor =
-        static_cast<intptr_t>(update_rva) - encoded(update_method);
+        static_cast<intptr_t>(addresses.update) - encoded(update_method);
     if (!encoded(update_method) ||
-        anchor + encoded(instance_method) != instance_rva ||
-        anchor + encoded(find_method) != find_rva)
+        anchor + encoded(instance_method) != intptr_t(addresses.instance) ||
+        anchor + encoded(find_method) != intptr_t(addresses.find))
       throw std::runtime_error(
           "Live TDB method offsets do not match the Switch build");
   }
@@ -518,7 +517,8 @@ bool initialize_resident(const Module &main, const fs::path &directory,
     auto dir = (root / "autorun").string();
     if (!search.empty())
       search += ";";
-    search += dir + "/?.lua;" + dir + "/?/init.lua";
+    // The last one is the PC game's own folder, for require("reframework.autorun.x")
+    search += dir + "/?.lua;" + dir + "/?/init.lua;" + root.parent_path().string() + "/?.lua";
   }
   lua_pushstring(L, search.c_str());
   lua_setfield(L, -2, "path");
@@ -575,25 +575,23 @@ void mod_lua::log_message(int priority, const char *message) {
 }
 
 size_t prepare_player_probe(const Module &main, const fs::path &directory) {
-  constexpr uint8_t build_id[32] = {0x55, 0xd5, 0x0c, 0xa1, 0x80, 0x5e, 0x9c,
-                                    0x5b, 0xba, 0x50, 0x8d, 0x60, 0x1a, 0xdd,
-                                    0x85, 0x2f, 0x25, 0x5a, 0x32, 0xba};
   try {
     if (!resident_vm)
       return 0;
-    if (memcmp(main.build_id, build_id, sizeof(build_id)) != 0)
+    const GameAddresses *addresses = find_addresses(main);
+    if (!addresses)
       throw std::runtime_error("Unsupported main build ID for player probe");
     const Bytes text(main.base + main.seg_off[0], main.seg_size[0]);
-    if (main.seg_off[0] != 0 || read<uint32_t>(text, 0x6b61f2c) != 0xa9ba6ffc ||
-        read<uint32_t>(text, 0x6b621cc) != 0xf8687928 ||
-        read<uint32_t>(text, update_rva) != 0xd10103ff ||
-        read<uint32_t>(text, instance_rva) != 0xf00920a8 ||
-        read<uint32_t>(text, find_rva) != 0xf9405428)
+    if (main.seg_off[0] != 0 || read<uint32_t>(text, addresses->invoke) != 0xa9ba6ffc ||
+        read<uint32_t>(text, addresses->invoke + 0x2a0) != 0xf8687928 ||
+        read<uint32_t>(text, addresses->update) != 0xd10103ff ||
+        read<uint32_t>(text, addresses->instance) != addresses->instance_code ||
+        read<uint32_t>(text, addresses->find) != 0xf9405428)
       throw std::runtime_error(
           "Player probe entry points differ from the verified NS build");
-    player_probe = std::make_unique<PlayerProbe>(main, directory);
+    player_probe = std::make_unique<PlayerProbe>(main, *addresses, directory);
     report("PlayerManager.update probe ready");
-    return update_rva;
+    return addresses->update;
   } catch (const std::exception &e) {
     report(e.what(), true);
     return 0;
@@ -627,7 +625,7 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
         throw std::runtime_error("Engine thread context mismatch");
       resident_frame = std::make_unique<rise::ReadFrame>(rise::ReadFrame{
           p.main, *resident_metadata, 0, 0,
-          p.main.addr(update_rva) - p.encoded(update_method), true});
+          p.main.addr(p.addresses.update) - p.encoded(update_method), true});
       open_live_read(resident_vm.get(), *resident_frame);
       mod_lua::install_app_entries(p.main, *resident_metadata);
       load_scripts(resident_vm.get(), p.script.parent_path() / "autorun");
@@ -702,7 +700,7 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
       throw std::runtime_error("Could not create player probe Lua state");
     luaL_openlibs(L);
     rise::ReadFrame frame{p.main, p.tdb, context, manager,
-                          p.main.addr(update_rva) - p.encoded(update_method)};
+                          p.main.addr(p.addresses.update) - p.encoded(update_method)};
     open_live_read(L, frame);
     mod_lua::open_values(L);
     auto autorun = (p.script.parent_path() / "autorun").string();
@@ -722,6 +720,7 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
   }
 }
 
+#ifdef __ANDROID__
 // For the MOD UI button: 0 no Lua runtime (no scripts installed), 1 scripts loaded but not running yet (they start
 // with the game's first frame in a village or quest), 2 running
 extern "C" JNIEXPORT jint JNICALL Java_io_github_iamwilmar_mhriseport_ModUi_nativeRuntime(JNIEnv *, jclass) {
@@ -757,6 +756,7 @@ Java_io_github_iamwilmar_mhriseport_SettingsMenu_nativeLuaReport(JNIEnv *env,
                             reinterpret_cast<const jbyte *>(text.data()));
   return result;
 }
+#endif
 
 bool run_tdb_autorun(const Module &main, const fs::path &directory) {
   try {

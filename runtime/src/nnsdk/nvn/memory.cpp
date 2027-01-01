@@ -160,6 +160,8 @@ void nvnMemoryPoolFinalize(void* pool) {
         if (!nvn::publish_virtual_pool(pool)) return;
     }
     if (std::unique_ptr<nvn::MemoryPool> p = nvn::g_memory_pools.take(pool); p && p->reserved) {
+        std::lock_guard lock(nvn::executor_mutex());
+        nvn::forget_memory(p->storage, p->size);
         munmap(p->storage, (p->size + page_size() - 1) & ~(page_size() - 1));
     }
 }

@@ -1,4 +1,6 @@
 #include "loader/application_lua.h"
+#include "loader/game_addresses.h"
+#include "loader/imports.h"
 #include "loader/lua_mod_hooks.h"
 #include "loader/lua_frame_gc.h"
 #include "loader/mod_ui.h"
@@ -26,7 +28,8 @@ struct Entry {
 };
 constexpr size_t slot_count = 269;
 std::array<Entry, slot_count> entries;
-int begin_rendering = -1, end_rendering = -1;
+int begin_rendering = -1, end_rendering = -1, update_hid = -1;
+void (*before_input)(){}, (*before_rendering)(){};  // late_input.h
 FrameGc *frame_gc{};
 int entry_index(std::string_view name) {
   for (size_t i = 0; i < entries.size(); ++i)
@@ -138,6 +141,8 @@ void fire(lua_State *L, Phase phase, int index) {
   lua_settop(L, top);
 }
 void dispatch_index(size_t index, void *instance) {
+  if (int(index) == update_hid) before_input();
+  if (int(index) == begin_rendering) before_rendering();
   {
     std::lock_guard lock(mutex);
     if (entries[index].before) fire(active.load(), Phase::Before, index);
@@ -236,11 +241,12 @@ void draw_ui() {
   fire(active.load(), Phase::Ui, -1);
 }
 void draw_frame() { fire(active.load(), Phase::Frame, -1); }
+bool app_entries_installed() { return attached; }
 void install_app_entries(const Module &m, rise::Tdb &db) {
   std::lock_guard lock(mutex);
   if (attached)
     return;
-  auto app_slot = *reinterpret_cast<const uintptr_t *>(m.addr(0x12674850));
+  auto app_slot = *reinterpret_cast<const uintptr_t *>(m.addr(rise::find_addresses(m)->application));
   auto app = app_slot ? *reinterpret_cast<const uintptr_t *>(app_slot) : 0;
   if (!app)
     throw std::runtime_error("via.Application not initialized");
@@ -268,7 +274,11 @@ void install_app_entries(const Module &m, rise::Tdb &db) {
   begin_rendering = entry_index("BeginRendering");
   if (begin_rendering < 0)
     throw std::runtime_error("Missing game frame entries");
+  before_input = reinterpret_cast<void (*)()>(nnsdk_symbol("nnsdk_before_input"));
+  before_rendering = reinterpret_cast<void (*)()>(nnsdk_symbol("nnsdk_before_rendering"));
   observe(begin_rendering);
+  update_hid = entry_index("UpdateHID");
+  if (update_hid >= 0) observe(update_hid);
   end_rendering = entry_index("EndRendering");
   if (end_rendering >= 0) {
     observe(end_rendering);

@@ -21,7 +21,12 @@ constexpr char kMagic[8] = {'N', 'V', 'S', 'P', 'I', 'R', 'V', '1'};
 constexpr uint32_t kFormat = 1;
 constexpr uint32_t kRecordMagic = 0x52565053;  // "SPVR"
 constexpr size_t kHeaderSize = 32, kRecordHeader = 32;
-constexpr uint64_t kMaxFile = 128ull << 20;  // tope: con más, se deja de añadir
+// tope: con más, se deja de añadir (on Linux the preload alone fills 128 MB in one hunt)
+#ifdef __ANDROID__
+constexpr uint64_t kMaxFile = 128ull << 20;
+#else
+constexpr uint64_t kMaxFile = 512ull << 20;
+#endif
 constexpr uint32_t kResourceWords = 18;      // campos de un Resource (con uno de reserva)
 
 uint64_t fnv(const uint8_t* p, size_t n) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "loader/game_addresses.h"
 #include "loader/tdb71.h"
 struct lua_State;
 namespace rise {
@@ -9,6 +10,7 @@ struct ReadFrame {
   uintptr_t manager;
   uintptr_t encoded_base;
   bool persistent = false;
+  const GameAddresses *addresses = find_addresses(main);
 };
 void open_live_read(lua_State *L, ReadFrame &frame);
 void validate_reflection_hook(lua_State *L, uint32_t method);

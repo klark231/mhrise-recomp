@@ -1,4 +1,5 @@
 #pragma once
+#include "nnsdk/nvn/hdr.h"
 #include "nnsdk/nvn/vk.h"
 
 namespace nvn {
@@ -8,6 +9,8 @@ struct PresentImage {
     VkSemaphore ready = VK_NULL_HANDLE;
     VkFence released = VK_NULL_HANDLE;
     bool pending = false;
+    VkImageView view = VK_NULL_HANDLE;  // Linux, with an overlay (linux/overlay.h)
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
 };
 
 inline void present_image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {
@@ -32,10 +35,14 @@ inline void present_image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLay
 inline void order_present_writes(VkCommandBuffer cmd, VkImage image) {
     present_image_barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 }
+// A pass over a swapchain image in TRANSFER_DST_OPTIMAL, which it stays in. PresentImage::framebuffer goes with any of them
+VkRenderPass present_pass(VkFormat format, VkAttachmentLoadOp load);
+
 // Both frame producers supply a GENERAL source and an optional view eligible for FSR.
 VkRect2D picture_rect(VkExtent2D screen);
 VkRect2D picture_crop(VkExtent2D source, VkRect2D requested);
 enum class PicturePath { Clear, Blit, Fsr };
 PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr_view, VkExtent2D size, VkRect2D crop,
-                     VkImage target, VkFormat format, VkExtent2D extent);
+                     VkImage target, VkFormat format, VkExtent2D extent, VkFramebuffer frame = VK_NULL_HANDLE,
+                     const hdr::Brightness* final_pass = nullptr);
 } // namespace nvn

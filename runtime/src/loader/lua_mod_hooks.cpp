@@ -192,10 +192,7 @@ void mod_lua::tag_method(lua_State *L, uint32_t id) {
 }
 void mod_lua::install_api(lua_State *L, Tdb &t, const Module &main) {
   db = &t;
-  constexpr uint8_t supported[32] = {0x55, 0xd5, 0x0c, 0xa1, 0x80, 0x5e, 0x9c,
-                                     0x5b, 0xba, 0x50, 0x8d, 0x60, 0x1a, 0xdd,
-                                     0x85, 0x2f, 0x25, 0x5a, 0x32, 0xba};
-  profile_matches = !memcmp(main.build_id, supported, sizeof supported);
+  profile_matches = rise::find_addresses(main) != nullptr;
   initialize_native_hooks(L, t, main);
   for (auto [name, fn] :
        {std::pair<const char *, lua_CFunction>{"hook", register_hook},

@@ -4,6 +4,7 @@
 // la ventana de 1280x720) y 0x3f (R11G11B10F, el del buffer HDR).
 
 #include <cstdint>
+#include <vector>
 
 #include "nnsdk/nvn/vk.h"
 #include "nnsdk/nvn/vertex_fetch.h"
@@ -22,6 +23,10 @@ struct FormatInfo {
 
 // nullptr si no lo conocemos todavía (se registra en el log).
 const FormatInfo* format_info(int nvn_format);
+
+// The formats a view of a colour image can have: those of its size. Turnip turns UBWC compression off for a
+// MUTABLE_FORMAT image without this list, or with E5B9G9R9 in it. Empty: no list for this format.
+std::vector<VkFormat> compressible_view_formats(VkFormat format);
 
 // A vertex attribute as Vulkan reads it: its format, and how the vertex shader takes it (VertexFetch, plus
 // kFetchWIsOne when a three-component format is read as four and w has to read as 1, as it does on the console).

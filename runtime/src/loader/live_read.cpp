@@ -12,6 +12,8 @@
 #include <lua.hpp>
 #include <mutex>
 #include <optional>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <vector>
 
 namespace rise {
@@ -37,6 +39,9 @@ bool isa(Tdb &t, uint32_t id, uint32_t expected) {
     if (id == expected)
       return true;
   return false;
+}
+bool is_interface(const Tdb &t, uint32_t id) {
+  return read<uint32_t>(t.types, 72ull * id + 16) & 0x20;  // TypeAttributes.Interface
 }
 uint32_t actual_type(Tdb &t, uintptr_t obj) {
   auto info = *reinterpret_cast<const uintptr_t *>(obj);
@@ -69,8 +74,8 @@ void push_obj(lua_State *L, ReadFrame &f, uintptr_t obj, uint32_t expected) {
   auto *handle = static_cast<Object *>(lua_newuserdatauv(L, sizeof(Object), 0));
   *handle = {obj, id};
   if (f.persistent) {
-    reinterpret_cast<void (*)(uintptr_t)>(f.main.addr(0x6b43e80))(obj);
-    handle->release = f.main.addr(0x6b44408);
+    reinterpret_cast<void (*)(uintptr_t)>(f.main.addr(f.addresses->add_ref))(obj);
+    handle->release = f.main.addr(f.addresses->release);
   }
   luaL_setmetatable(L, object_mt);
   if (f.persistent) {
@@ -128,7 +133,8 @@ enum class ValueKind {
   Mat4,
   Struct
 };
-ValueKind value_kind(Tdb &db, uint32_t id) {
+ValueKind value_kind(Tdb &db, uint32_t id);
+ValueKind find_value_kind(Tdb &db, uint32_t id) {
   auto name = db.full_name(id);
   if (name == "System.String")
     return ValueKind::String;
@@ -158,6 +164,13 @@ ValueKind value_kind(Tdb &db, uint32_t id) {
     if (name == type)
       return kind;
   return ValueKind::Struct;
+}
+ValueKind value_kind(Tdb &db, uint32_t id) {
+  static std::unordered_map<uint32_t, ValueKind> kinds;  // of the game's only Tdb
+  auto known = kinds.find(id);
+  if (known == kinds.end())
+    known = kinds.emplace(id, find_value_kind(db, id)).first;
+  return known->second;
 }
 std::span<uint8_t> boxed_payload(ReadFrame &f, uintptr_t obj, uint32_t id) {
   auto class_info = *reinterpret_cast<const uintptr_t *>(obj);
@@ -302,7 +315,8 @@ void read_box(lua_State *L, ReadFrame &f, uintptr_t value, uint32_t expected) {
     return;
   }
   auto actual = actual_type(f.db, value);
-  if (!isa(f.db, actual, expected))
+  // (the class behind an interface isn't among its parents)
+  if (!is_interface(f.db, expected) && !isa(f.db, actual, expected))
     throw std::runtime_error("Incorrect managed return type");
   auto kind = value_kind(f.db, actual);
   if (kind == ValueKind::String) {
@@ -335,7 +349,7 @@ uintptr_t managed_string(lua_State *L, ReadFrame &f, int index) {
   if (utf16.size() > INT32_MAX)
     throw std::runtime_error("Managed string too long");
   using NewString = uintptr_t (*)(uintptr_t, size_t, const char16_t *, int);
-  auto str = reinterpret_cast<NewString>(f.main.addr(0x6b638b8))(
+  auto str = reinterpret_cast<NewString>(f.main.addr(f.addresses->new_string))(
       engine_context(f), utf16.size(), nullptr, 0);
   if (!str || actual_type(f.db, str) != f.db.find("System.String") ||
       *reinterpret_cast<const int32_t *>(str + 0x10) != int32_t(utf16.size()))
@@ -345,7 +359,7 @@ uintptr_t managed_string(lua_State *L, ReadFrame &f, int index) {
 }
 uintptr_t allocate_managed(ReadFrame &f, uint32_t expected, bool persistent) {
   using Allocate = uintptr_t (*)(uintptr_t, const uint8_t *, int);
-  auto instance = reinterpret_cast<Allocate>(f.main.addr(0x6b64068))(
+  auto instance = reinterpret_cast<Allocate>(f.main.addr(f.addresses->allocate))(
       engine_context(f), f.db.types.data() + 72ull * expected, persistent ? 1 : 0);
   if (!instance || actual_type(f.db, instance) != expected)
     throw std::runtime_error("Game VM could not allocate " + f.db.full_name(expected));
@@ -408,7 +422,8 @@ size_t callable_signature(Tdb &d, uint32_t method) {
   auto type = owner(d, method);
   auto declared = d.full_name(type);
   bool game = declared.starts_with("snow.") || declared.starts_with("via.");
-  bool collection = declared == "System.Array" ||
+  bool collection = declared == "System.Array" || declared.ends_with("[]") ||
+                    declared.starts_with("System.Array.") ||
                     declared.starts_with("System.Collections.Generic.") ||
                     declared.starts_with("System.Collections.ObjectModel.ReadOnlyCollection`1<");
   bool activator = declared == "System.Activator" &&
@@ -527,24 +542,47 @@ uintptr_t ref_argument(lua_State *L, ReadFrame &f, int index, uint32_t type) {
     address |= uintptr_t{1} << 63;
   return address;
 }
+bool fits_register(ValueKind kind) { return kind >= ValueKind::Bool && kind <= ValueKind::U64; }
+// ValueType:get_address() gives scripts the address of the box
+uintptr_t scalar_ref_argument(lua_State *L, ReadFrame &f, int index, uint32_t type) {
+  if (!lua_isinteger(L, index) || !push_cached_live_object(L, lua_tointeger(L, index), type))
+    throw std::runtime_error("Expected the address of a " + f.db.full_name(type));
+  auto box = object(L, -1);
+  lua_pop(L, 1);
+  if (box.type != type)
+    throw std::runtime_error("Expected the address of a " + f.db.full_name(type));
+  return reinterpret_cast<uintptr_t>(boxed_payload(f, box.address, type).data());
+}
+uintptr_t register_argument(lua_State *L, int index, ValueKind kind) {
+  uintptr_t value = 0;
+  write_scalar(L, index, kind, {reinterpret_cast<uint8_t *>(&value), sizeof(value)});
+  return value;
+}
 uintptr_t invoke_reference_method(lua_State *L, ReadFrame &f, uint32_t method,
                                   uintptr_t receiver, int arg, size_t sig,
-                                  uintptr_t ctx, std::span<uintptr_t> args) {
+                                  uintptr_t ctx, std::span<uintptr_t> args, uintptr_t &result) {
   auto &db = f.db;
   auto flags = read<uint16_t>(db.method_impl(method), 4);
+  auto returned = value_kind(db, db.parameter_type(sig, 0));
   if ((flags & (0x10 | 0x40)) ||
       value_kind(db, owner(db, method)) != ValueKind::Reference ||
-      value_kind(db, db.parameter_type(sig, 0)) != ValueKind::Void)
-    throw std::runtime_error("ByRef invocation requires a nonvirtual void instance method on a class");
+      (returned != ValueKind::Void && returned != ValueKind::Reference && returned != ValueKind::String))
+    throw std::runtime_error("ByRef invocation requires a nonvirtual instance method on a class without a value as result: " +
+                             db.full_name(owner(db, method)) + "." + db.prototype(method, owner(db, method)));
   for (size_t i = 0; i < args.size(); ++i) {
     auto type = db.parameter_type(sig, i + 1);
     auto modifier = db.parameter_modifier(sig, i + 1);
     auto kind = value_kind(db, type);
-    if ((kind != ValueKind::Reference && kind != ValueKind::String) ||
+    bool scalar = fits_register(kind);
+    if ((!scalar && kind != ValueKind::Reference && kind != ValueKind::String) ||
         (modifier != 0 && modifier != 2))
-      throw std::runtime_error("Unsupported ByRef method signature");
-    args[i] = modifier == 2 ? ref_argument(L, f, arg + i, type)
-                            : method_argument(L, f, arg + i, type, true);
+      throw std::runtime_error("Unsupported ByRef method signature: " + db.prototype(method, owner(db, method)));
+    if (scalar)
+      args[i] = modifier == 2 ? scalar_ref_argument(L, f, arg + i, type)
+                              : register_argument(L, arg + i, kind);
+    else
+      args[i] = modifier == 2 ? ref_argument(L, f, arg + i, type)
+                              : method_argument(L, f, arg + i, type, true);
   }
 
   // NS's boxed Invoke would type-check the slot as an object and unbox it.
@@ -562,7 +600,7 @@ uintptr_t invoke_reference_method(lua_State *L, ReadFrame &f, uint32_t method,
   call.arguments = args.data();
   call.receiver = receiver;
   (void)function(f, method);
-  auto table = *reinterpret_cast<const uintptr_t *>(f.main.addr(0x12a7a798));
+  auto table = *reinterpret_cast<const uintptr_t *>(f.main.addr(f.addresses->wrappers));
   auto entry = table + sizeof(uintptr_t) * read<uint16_t>(db.byte_pool, sig + 2);
   if (!f.main.contains(entry) || !f.main.contains(entry + sizeof(uintptr_t) - 1))
     throw std::runtime_error("Managed invocation table unavailable");
@@ -571,7 +609,19 @@ uintptr_t invoke_reference_method(lua_State *L, ReadFrame &f, uint32_t method,
   if (wrapper % 4 || wrapper - text >= f.main.seg_size[0])
     throw std::runtime_error("Invalid managed signature wrapper");
   reinterpret_cast<void (*)(InvokeFrame *, uintptr_t)>(wrapper)(&call, ctx);
+  result = call.result;
   return call.exception;
+}
+// The Switch build has no array bounds checks, so an index that throws on PC returns stray memory here.
+void require_object(uintptr_t address) {
+  for (int hop = 0; hop < 2; ++hop) {
+    uintptr_t next = 0;
+    iovec local{&next, sizeof(next)};
+    iovec remote{reinterpret_cast<void *>(address), sizeof(next)};
+    if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != sizeof(next))
+      throw std::runtime_error("Method returned an invalid object");
+    address = next;
+  }
 }
 int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
                  uintptr_t receiver, int arg, bool keep_box = false) {
@@ -651,13 +701,13 @@ int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
   }
   uintptr_t result = 0, wrapper_exception = 0;
   if (!skip && byref)
-    wrapper_exception = invoke_reference_method(L, f, method, receiver, arg, sig, ctx, args);
+    wrapper_exception = invoke_reference_method(L, f, method, receiver, arg, sig, ctx, args, result);
   else if (!skip) {
     for (unsigned i = 0; i < count; ++i)
       args[i] = method_argument(L, f, arg + i, d.parameter_type(sig, i + 1), true);
     using Invoke = uintptr_t (*)(uintptr_t, const uint8_t *, uintptr_t,
                                  const uintptr_t *, uint32_t);
-    result = reinterpret_cast<Invoke>(f.main.addr(0x6b61f2c))(
+    result = reinterpret_cast<Invoke>(f.main.addr(f.addresses->invoke))(
         ctx, d.methods.data() + 12ull * method, receiver, args.data(), count);
   }
   auto &exception = *reinterpret_cast<uintptr_t *>(exception_frame + 0x18);
@@ -671,6 +721,8 @@ int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
   if (!skip && !result && result_kind != ValueKind::Reference &&
       result_kind != ValueKind::String && result_kind != ValueKind::Void)
     throw std::runtime_error("Missing boxed return value");
+  if (!skip && result && result_kind == ValueKind::Reference)
+    require_object(result);
   if (result_kind == ValueKind::Void || skip)
     lua_pushnil(L);
   else if (keep_box)
@@ -791,7 +843,7 @@ uintptr_t motion_node(ReadFrame &f, uintptr_t tree, uint64_t id) {
   if (!tree)
     return 0;
   using Lookup = uintptr_t (*)(uintptr_t, uint64_t);
-  return reinterpret_cast<Lookup>(f.main.addr(0x7d2513c))(tree, id);
+  return reinterpret_cast<Lookup>(f.main.addr(f.addresses->find_node))(tree, id);
 }
 int node_status(lua_State *L) {
   auto tree = layer_tree(L, lua_upvalueindex(2));
@@ -933,7 +985,7 @@ struct NativeTypes {
 int native_singleton(lua_State *L) {
   auto &f = frame(L);
   const char *name = luaL_checkstring(L, 1);
-  const auto &registry = *reinterpret_cast<const NativeTypes *>(f.main.addr(0x12a8c030));
+  const auto &registry = *reinterpret_cast<const NativeTypes *>(f.main.addr(f.addresses->native_types));
   if (registry.size > registry.capacity || (registry.size && !registry.items))
     return luaL_error(L, "Invalid native type registry");
   // Cache the index, not the instance. Revalidate it if the registry changes.
@@ -996,7 +1048,7 @@ int push_runtime_type(lua_State *L, ReadFrame &f, uint32_t id) {
     return 1;
   }
   // System.Object.GetType indexes the managed System.Type table by TDB ID.
-  auto slot = *reinterpret_cast<uintptr_t *>(f.main.addr(0x12674830));
+  auto slot = *reinterpret_cast<uintptr_t *>(f.main.addr(f.addresses->type_table));
   auto table = slot ? *reinterpret_cast<const uintptr_t *const *>(slot) : nullptr;
   if (!table)
     throw std::runtime_error("Runtime type table unavailable");
@@ -1264,6 +1316,30 @@ int invoke_descriptor(lua_State *L) {
   }
   return lua_error(L);
 }
+// The static fields of a type, nullptr until the game first uses it. The table sits where REFramework's
+// VM::update_pointers looks for it, before the VM's pointer to the TDB (+0x2e00)
+static const uint8_t *static_fields(ReadFrame &f, uint32_t type) {
+  struct Table {
+    const uint8_t *const *types;
+    uint32_t count;
+  };
+  auto vm = *reinterpret_cast<const uintptr_t *>(f.main.addr(f.addresses->vm));
+  const auto &table = *reinterpret_cast<const Table *>(vm + 0x2dc8);
+  if (table.count != f.db.types.size() / 72)
+    throw std::runtime_error("Static field table not found");
+  return table.types[type];
+}
+static int read_static_field(lua_State *L, ReadFrame &f, const Tdb::Field &field) {
+  auto *fields = static_fields(f, field.owner);
+  auto kind = value_kind(f.db, field.type);
+  if (!fields)
+    lua_pushnil(L);
+  else if (kind == ValueKind::Reference || kind == ValueKind::String)
+    read_box(L, f, *reinterpret_cast<const uintptr_t *>(fields + field.offset), field.type);
+  else
+    read_scalar(L, kind, {fields + field.offset, 64});  // (64: the largest, a matrix)
+  return 1;
+}
 static int descriptor_field(lua_State *L, bool write) {
   try {
     auto &f = live_frame(L);
@@ -1282,6 +1358,8 @@ static int descriptor_field(lua_State *L, bool write) {
                     slice(f.db.byte_pool, off, f.db.byte_pool.size() - off));
       return 1;
     }
+    if (field.flags & 0x10)
+      return read_static_field(L, f, field);
     auto o = object(L, 2);
     if (!isa(f.db, o.type, declaring))
       throw std::runtime_error("Incorrect field receiver");
@@ -1313,7 +1391,7 @@ int descriptor_create_instance(lua_State *L) {
 }
 static uintptr_t camera_address(ReadFrame &f) {
   auto ctx = engine_context(f);
-  auto slot = *reinterpret_cast<const uintptr_t *>(f.main.addr(0x12674898));
+  auto slot = *reinterpret_cast<const uintptr_t *>(f.main.addr(f.addresses->scene_manager));
   auto scene = slot ? *reinterpret_cast<const uintptr_t *>(slot) : 0;
   using Get = uintptr_t (*)(uintptr_t, uintptr_t);
   auto view = scene ? reinterpret_cast<Get>(function(f, 734924))(ctx, scene) : 0;
@@ -1357,7 +1435,7 @@ uintptr_t current_vm_context(const Module &m) {
     return 0;
   int32_t index;
   memcpy(&index, reinterpret_cast<const char *>(layout) + 0x20, sizeof(index));
-  auto vm = *reinterpret_cast<const uintptr_t *>(m.addr(0x12950358));
+  auto vm = *reinterpret_cast<const uintptr_t *>(m.addr(find_addresses(m)->vm));
   if (!vm || index < 0 ||
       uint32_t(index) >= *reinterpret_cast<uint32_t *>(vm + 0x410))
     return 0;
@@ -1438,6 +1516,18 @@ int managed_pairs(lua_State *L) {
   }
   return lua_error(L);
 }
+int managed_length(lua_State *L) {
+  try {
+    auto &f = frame(L);
+    auto o = object(L, 1);
+    if (!isa(f.db, o.type, f.db.find("System.Array")))
+      throw std::runtime_error("Only managed arrays have a length");
+    return array_access(L, f, o, "get_size", 2);
+  } catch (const std::exception &e) {
+    lua_pushstring(L, e.what());
+  }
+  return lua_error(L);
+}
 void open_live_read(lua_State *L, ReadFrame &f) {
   lua_pushlightuserdata(L, &f);
   lua_rawsetp(L, LUA_REGISTRYINDEX, &frame_key);
@@ -1455,6 +1545,9 @@ void open_live_read(lua_State *L, ReadFrame &f) {
   lua_pushlightuserdata(L,&f);
   lua_pushcclosure(L,managed_pairs,1);
   lua_setfield(L,-2,"__pairs");
+  lua_pushlightuserdata(L, &f);
+  lua_pushcclosure(L, managed_length, 1);
+  lua_setfield(L, -2, "__len");
   lua_pushlightuserdata(L, &f);
   lua_pushcclosure(
       L,

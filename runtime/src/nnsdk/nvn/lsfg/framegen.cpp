@@ -44,6 +44,10 @@
 #include "nnsdk/nvn/lsfg/motion.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
+#ifndef __ANDROID__
+#include "linux/overlay.h"
+#include "nnsdk/runtime.h"
+#endif
 
 namespace nvn::lsfg {
 
@@ -173,6 +177,9 @@ FrameGen g_framegen;
 
 uint32_t FrameGen::swapchain_images(const VkSurfaceCapabilitiesKHR& caps) {
     uint32_t n = 3;
+#ifndef __ANDROID__
+    if (!NVN_FLAG("lsfg")) return caps.maxImageCount ? std::min(n, caps.maxImageCount) : n;  // (more images: more input lag)
+#endif
     const std::string dll = find_dll();
     if (!dll.empty()) {
         n = 4 + kMaxExtra;
@@ -555,6 +562,9 @@ bool FrameGen::record_blit(hud::Uploads& uploads, VkCommandBuffer blit, const Wi
     const Image& out = chain_->output();
     compose_picture(blit, out.image, out.view, out.extent, {{0,0}, out.extent}, image, w.format, w.extent);
     hud::record(uploads, blit, image, w.extent, w.format);
+#ifndef __ANDROID__
+    overlay::record(blit, w, image);
+#endif
     present_image_barrier(blit, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (VkResult r = vkEndCommandBuffer(blit); r != VK_SUCCESS)
         return disable(std::string("vkEndCommandBuffer: ") + vk_result_name(r)), false;
@@ -562,7 +572,7 @@ bool FrameGen::record_blit(hud::Uploads& uploads, VkCommandBuffer blit, const Wi
 }
 
 void FrameGen::present(Window& w, ResourceRef<Texture> source) {
-    const bool on = NVN_FLAG("lsfg");
+    const bool on = NVN_FLAG("lsfg") && !w.hdr10;  // (its pictures stop at white)
     const Clock::time_point now = Clock::now();
     const double dt = last_ == Clock::time_point{} ? 0.0 : ms_between(last_, now);
     last_ = now;
@@ -796,6 +806,9 @@ int64_t FrameGen::refresh_ns(const Window& w) {
         if (get && get(c->device, w.swapchain, &d) == VK_SUCCESS && d.refreshDuration >= 4000000 &&
             d.refreshDuration <= 50000000)
             refresh_ns_ = static_cast<int64_t>(d.refreshDuration);
+#ifndef __ANDROID__
+        if (const float hz = nnsdk::host().window_state->refresh_hz; hz >= 20) refresh_ns_ = std::llround(1e9 / hz);
+#endif
         NVN_LOG("lsfg: la pantalla refresca cada %.2f ms (%.0f Hz)\n", refresh_ns_ / 1e6, 1e9 / refresh_ns_);
     }
     return refresh_ns_;

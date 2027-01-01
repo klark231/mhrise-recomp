@@ -214,7 +214,8 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     fenced.commands = {red, cmd::FenceSync{nullptr, 1}};
     if (!executor.run({&fenced}) || !executor.virtual_pending_.load() ||
         !nvnMemoryPoolMapVirtual(&virt, 1, &raw_page) || bytes[0] != 255 || bytes[tile-2] != 0) return false;
-    if (!executor.run({&fenced}) || executor.virtual_pending_.load() || bytes[tile] != 255 || bytes[2*tile-2] != 0) return false;
+    if (!executor.run({&fenced}) || !executor.virtual_pending_.load() || !publish_virtual_pool(nullptr) || bytes[tile] != 255 ||
+        bytes[2*tile-2] != 0) return false;
     if (!nvnMemoryPoolMapVirtual(&virt, 1, &native_page) || !executor.run({&fenced}) || !executor.virtual_pending_.load()) return false;
     int raw_buffer;
     TestBufferBuilder raw_view{nullptr, &virt, 0, tile};
@@ -366,7 +367,7 @@ extern "C" int test_texture_sync() {
     Texture* snap = e.sample_source(source, {}, ViewUse::Sampled, targets);
     if (!snap || snap->image == source.image || read_byte(*snap, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 64) != 32) return 4;
     bytes[256] = 91;  // between the first 64 bytes of each 4 KiB page
-    if (content_hash(source) != source.content_hash) return 5;
+    if (content_hash(source.storage, source.layout.total_size()) != source.content_hash) return 5;
     e.frame_ = source.next_full_check;
     if (!e.cpu_texture_changed(source)) return 6;
     e.upload(source);
