@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Frame generation from the game's own motion, 3: the texels nothing landed on (gm_place's list). Each is either a crack in
+// something that grew or turned (the same thing on both sides of it: its motion) or what B doesn't see, covered by something
+// in front: then the farthest of what's around it, because what gets covered is behind. Filled in place, marked so that no
+// other takes it from there.
+#define PLACED
+#include "game_motion.glsl"
+layout(local_size_x = 64) in;
+
+uint key_at(ivec2 q) {
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, p.size))) return 0u;
+    const uint key = key_of(cell(q)), depth = key_depth(key);
+    return depth == kSeen || depth == kUnseen ? 0u : key;
+}
+void put(ivec2 at, ivec2 from, uint key, uint mark) {
+    texel[cell(at)] = make_key(mark, clamp(at - from + key_offset(key), ivec2(-kReach), ivec2(kReach)));
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= holes) return;
+    const uint hole = texel[p.size.x * p.size.y + gl_GlobalInvocationID.x];
+    const ivec2 at = ivec2(hole & 0xffffu, hole >> 16);
+    const ivec2 ways[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
+    uint best = 0u;
+    ivec2 from = at;
+    for (int k = 0; k < 4; k++) {
+        ivec2 a = at + ways[k], b = at - ways[k];
+        uint ka = key_at(a), kb = key_at(b);
+        if (ka == 0u) a += ways[k], ka = key_at(a);
+        if (kb == 0u) b -= ways[k], kb = key_at(b);
+        if (ka == 0u || kb == 0u) continue;
+        const bool back = key_depth(ka) < key_depth(kb);  // (the one behind, and only if both are about as far: 30 %)
+        const uint low = back ? ka : kb, high = back ? kb : ka;
+        if ((key_depth(high)) - (key_depth(low)) <= 19u && key_depth(low) > key_depth(best)) best = low, from = back ? a : b;
+    }
+    if (best != 0u) {
+        put(at, from, best, kSeen);
+        return;
+    }
+    best = ~0u;
+    for (int k = 0; k < 4; k++) {
+        const ivec2 way = k < 2 ? ways[k] : -ways[k - 2];
+        for (int far = 1; far <= 64; far += far) {
+            const uint key = key_at(at + way * far);
+            if (key == 0u) continue;
+            if (key_depth(key) < key_depth(best)) best = key, from = at + way * far;
+            break;
+        }
+    }
+    if (best != ~0u) put(at, from, best, kUnseen);
+}

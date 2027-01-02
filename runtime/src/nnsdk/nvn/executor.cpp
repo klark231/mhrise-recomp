@@ -53,6 +53,8 @@
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/filters.h"
 #include "nnsdk/nvn/fsr.h"
+#include "nnsdk/nvn/game_motion.h"
+#include "nnsdk/nvn/motion_blur.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
 #include "nnsdk/nvn/flags.h"
@@ -187,6 +189,21 @@ public:
         const uint64_t target = given_;
         done_.wait(lock, [&] { return handed_.load(std::memory_order_relaxed) >= target; });
     }
+    // None goes on the queue until let_go(), or that long
+    void hold(std::chrono::microseconds most) {
+        std::lock_guard lock(m_);
+        held_until_ = std::chrono::steady_clock::now() + most;
+        held_ = true;
+    }
+    void let_go() {
+        std::lock_guard lock(m_);
+        held_ = false;
+        work_.notify_one();
+    }
+    bool held() {
+        std::lock_guard lock(m_);
+        return held_;
+    }
     bool handed(uint64_t submit) const { return handed_.load(std::memory_order_acquire) >= submit; }
     void wait_handed(uint64_t submit) {
         if (handed(submit)) return;
@@ -229,7 +246,8 @@ private:
     std::atomic<bool> any_failed_{false};
     uint64_t given_ = 0;
     std::atomic<uint64_t> handed_{0};  // the last one on the queue (or failed); written with m_
-    bool started_ = false;
+    bool started_ = false, held_ = false;
+    std::chrono::steady_clock::time_point held_until_{};
     Stats stats_;
 };
 SubmitThread& g_submits = *new SubmitThread;  // (never destroyed: its thread lives as long as the process)
@@ -860,6 +878,8 @@ void SubmitThread::loop() {
     std::unique_lock lock(m_);
     for (;;) {
         work_.wait(lock, [&] { return !jobs_.empty(); });
+        while (held_ && std::chrono::steady_clock::now() < held_until_) work_.wait_until(lock, held_until_);
+        held_ = false;
         const Job job = jobs_.front();
         jobs_.pop_front();
         lock.unlock();
@@ -1379,6 +1399,40 @@ private:
     void apply(const Command& c);
     void draw(const cmd::Draw& d);
     void draw_unmoved(const cmd::Draw& d);
+    // Motion blur (motion_blur.h) and frame generation from the game's motion (game_motion.h): notes the scene's targets and
+    // its camera as the game draws, blurs the scene right after its temporal antialiasing has kept its copy of it, and keeps
+    // it all for the generator right before the interface. motion_ is this frame's.
+    void motion_after(const ProgramStage* fs);
+    struct {
+        Texture *velocity = nullptr, *depth = nullptr, *scene = nullptr, *effects = nullptr;
+        uint64_t velocity_frame = ~0ull, scene_frame = ~0ull, effects_frame = ~0ull, camera_frame = ~0ull;
+        VkExtent2D size{};
+        float camera[motion_blur::kCameraBytes / sizeof(float)];
+        bool logged = false;
+    } motion_;
+    // DEBUG (capture_series): a capture is then kSeriesFrames frames in a row, as the game makes them: the picture with and
+    // without its interface, the velocity, the depth, the effects' mask and the camera. Copied by the GPU into a buffer of
+    // its own and written out at the end, so the game doesn't wait between them.
+    static constexpr uint64_t kSeriesFrames = 5;
+    struct SeriesPart {
+        std::string name;
+        VkDeviceSize offset;
+        uint32_t width, height, texel;
+        VkFormat format;
+    };
+    struct {
+        uint64_t first = ~0ull;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint8_t* data = nullptr;
+        VkDeviceSize used = 0;
+        std::vector<SeriesPart> parts;
+        std::vector<std::pair<std::string, std::vector<float>>> cameras;
+    } series_;
+    bool in_series() const { return series_.data && frame_ >= series_.first && frame_ < series_.first + kSeriesFrames; }
+    void series_begin();
+    void series_copy(Texture& t, uint32_t width, uint32_t height, const char* what);
+    void series_frame(Texture* presented);  // at the end of each frame
     bool pending_shaders_ready();
     void clear_color(const cmd::ClearColor& c);
     void clear_depth_stencil(const cmd::ClearDepthStencil& c);
@@ -9198,6 +9252,92 @@ void Executor::draw(const cmd::Draw& in) {
     move_hud_element(in);
     draw_unmoved(in);
     restore_hud_element();
+    if (motion_blur::wanted() || game_motion::wanted() || in_series()) motion_after(st_.stages[static_cast<int>(Stage::Fragment)]);
+}
+
+// MH Rise's temporal antialiasing (16.0.1): one full screen draw with the scene, its velocity, its depth and last frame's
+// result, and then a texel for texel copy of what it made, kept for the next frame. Blurring goes after the copy: before
+// it, the blur would go round the history and build up. The copy is also the blur's source, so it needs none of its own.
+constexpr uint64_t kTemporalShader = 0x63bf3e9bacc382e2ull, kTemporalCopyShader = 0x6165571141ad5e15ull;
+// The finished scene brought to the interface's size, before the interface is drawn on it.
+constexpr uint64_t kSceneToInterfaceShader = 0x75cc74924ff2b1edull;
+
+void Executor::motion_after(const ProgramStage* fs) {
+    const cmd::SetRenderTargets& rt = st_.rt;
+    if (rt.count == 2) {  // the colour pass: the scene and, in RGBA16F, its velocity
+        if (rt.depth && rt.colors[1] && rt.colors[1]->desc.format == 0x29)
+            motion_.velocity = rt.colors[1], motion_.depth = rt.depth, motion_.velocity_frame = frame_;
+        // Smoke, sparks and the like move with no velocity of their own: where they are goes to an R8 target
+        else if (rt.colors[1] && rt.colors[1]->desc.format == 0x1 && motion_.velocity_frame == frame_ && rt.depth == motion_.depth)
+            motion_.effects = rt.colors[1], motion_.effects_frame = frame_;
+        return;
+    }
+    if (!fs || rt.count != 1 || !rt.colors[0]) return;
+    if (fs->print == kTemporalShader) {
+        const BufferRange& u = st_.bindings[static_cast<int>(Stage::Fragment)].uniforms[0];
+        if (!u.address || u.size < motion_blur::kCameraBytes || motion_.velocity_frame != frame_) return;
+        memcpy(motion_.camera, reinterpret_cast<const void*>(u.address), motion_blur::kCameraBytes);
+        motion_.scene = rt.colors[0];
+        motion_.scene_frame = motion_.camera_frame = frame_;
+        motion_.size = {static_cast<uint32_t>(std::max(st_.viewport.width, 0.0f)),
+                        static_cast<uint32_t>(std::max(st_.viewport.height, 0.0f))};
+        return;
+    }
+    if (fs->print == kSceneToInterfaceShader) {
+        Texture& picture = *rt.colors[0];
+        const VkExtent2D size{static_cast<uint32_t>(std::max(st_.viewport.width, 0.0f)), static_cast<uint32_t>(std::max(st_.viewport.height, 0.0f))};
+        if (in_series()) series_copy(picture, size.width, size.height, "scene");
+        if (game_motion::wanted() && motion_.camera_frame == frame_ && picture.image && picture.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+            picture.desc.width >= static_cast<int>(size.width) && picture.desc.height >= static_cast<int>(size.height) &&
+            motion_.velocity->image && motion_.depth->image) {
+            game_motion::Scene s{};
+            s.velocity = view(*motion_.velocity, {}, false);
+            s.depth = view(*motion_.depth, {}, false);
+            s.size = motion_.size;
+            s.camera = motion_.camera;
+            s.picture = picture.image;
+            s.picture_size = size;
+            split_why_ = "frame generation";
+            barrier();
+            prof_gpu_mark("compute", "frame generation");
+            game_motion::keep(cmd_, frame_, s);
+            note_gpu_work();
+            unbind_compute();
+        }
+        return;
+    }
+    // (no blur in a capture series: the pictures are what the game drew)
+    if (!motion_blur::wanted() || in_series() || fs->print != kTemporalCopyShader || motion_.scene_frame != frame_ || rt.colors[0] == motion_.scene) return;
+    motion_.scene_frame = ~0ull;  // (once)
+    Texture &scene = *motion_.scene, &copy = *rt.colors[0], &velocity = *motion_.velocity, &depth = *motion_.depth;
+    auto fits = [&](const Texture& t) {
+        return t.image && t.desc.width >= static_cast<int>(motion_.size.width) && t.desc.height >= static_cast<int>(motion_.size.height);
+    };
+    const bool usable = scene.storage_image && scene.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && copy.vk_format == scene.vk_format &&
+                        copy.desc.width == scene.desc.width && copy.desc.height == scene.desc.height && fits(scene) && fits(copy) &&
+                        fits(velocity) && fits(depth);
+    bool done = false;
+    if (usable) {
+        motion_blur::Scene s{};
+        s.velocity = view(velocity, {}, false);
+        s.depth = view(depth, {}, false);
+        s.source = view(copy, {}, false);
+        s.target = view(scene, {}, false, true);
+        s.size = motion_.size;
+        s.camera = motion_.camera;
+        split_why_ = "motion blur";
+        barrier();  // (the pass ends here, and what it drew can be read)
+        prof_gpu_mark("compute", "motion blur");
+        done = motion_blur::run(cmd_, s);
+        note_gpu_work();
+        unbind_compute();  // (what dispatch() bound is gone)
+    }
+    if (!motion_.logged || frame_ == trace_frame_) {
+        motion_.logged = true;
+        NVN_LOG("motion blur: scene %dx%d drawn at %ux%u, format %d%s: %s\n", scene.desc.width, scene.desc.height, motion_.size.width,
+                motion_.size.height, static_cast<int>(scene.vk_format), scene.storage_image ? "" : " (not writable from a shader)",
+                done ? "blurred" : "left as it was");
+    }
 }
 
 // A draw whose shader is still translating in the background is skipped: in a pass drawn every frame it shows a frame
@@ -12954,6 +13094,8 @@ bool Executor::hold_present(Texture& t, const VkRect2D& crop, VkFormat format, V
     const int32_t y1 = crop.extent.height ? std::min<int32_t>(static_cast<int32_t>(crop.extent.height), t.desc.height) : t.desc.height;
     out->view = view(t, TextureViewDesc{}, false);
     if (!out->view) return false;
+    out->image = t.image;
+    out->format = t.vk_format;
     out->size = {static_cast<uint32_t>(t.desc.width), static_cast<uint32_t>(t.desc.height)};
     out->viewport = {static_cast<uint32_t>(x1), static_cast<uint32_t>(y1)};
     g_output_aspect.store(static_cast<float>(t.desc.width) / static_cast<float>(t.desc.height), std::memory_order_relaxed);
@@ -13031,10 +13173,10 @@ void Executor::dump_depth(Texture& t, const std::string& name, int layer) {
 
 // DEPURACIÓN: los bits tal cual del mip 0 (para ver NaN/infinitos de un R11G11B10F: el volcado a RGBA8 los pierde).
 void Executor::dump_raw(Texture& t, const std::string& name) {
-    const uint32_t w = t.desc.width, h = t.desc.height;
+    const uint32_t w = t.desc.width, h = t.desc.height, texel = t.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
     begin();
     flush_clears(&t);
-    Staging::Alloc a = staging_->alloc(VkDeviceSize{w} * h * 4, 16);
+    Staging::Alloc a = staging_->alloc(VkDeviceSize{w} * h * texel, 16);
     if (!a.data) return;
     barrier();
     VkBufferImageCopy r{};
@@ -13050,9 +13192,113 @@ void Executor::dump_raw(Texture& t, const std::string& name) {
     if (FILE* f = fopen((dir + "/" + name + ".raw").c_str(), "wb")) {
         uint32_t hdr[3] = {w, h, static_cast<uint32_t>(t.vk_format)};
         fwrite(hdr, sizeof hdr, 1, f);
-        fwrite(src, 1, size_t{w} * h * 4, f);
+        fwrite(src, 1, size_t{w} * h * texel, f);
         fclose(f);
     }
+}
+
+void Executor::series_begin() {
+    constexpr VkDeviceSize kBytes = kSeriesFrames * (24ull << 20);  // (at 720p a frame is 17 MB)
+    if (series_.data) return;
+    VkContext* c = vk();
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = kBytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (vkCreateBuffer(c->device, &bi, nullptr, &series_.buffer) != VK_SUCCESS) return;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, series_.buffer, &mr);
+    constexpr VkMemoryPropertyFlags kShared = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = find_memory(mr.memoryTypeBits, kShared | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX) ai.memoryTypeIndex = find_memory(mr.memoryTypeBits, kShared);
+    void* mapped = nullptr;
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, nullptr, &series_.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(c->device, series_.buffer, series_.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(c->device, series_.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+        NVN_LOG("capture series: no memory for it\n");
+        vkDestroyBuffer(c->device, series_.buffer, nullptr);
+        vkFreeMemory(c->device, series_.memory, nullptr);
+        series_ = {};
+        return;
+    }
+    series_.data = static_cast<uint8_t*>(mapped);
+    series_.first = frame_ + 1;
+    NVN_LOG("capture series: frames %llu to %llu\n", static_cast<unsigned long long>(series_.first),
+            static_cast<unsigned long long>(series_.first + kSeriesFrames - 1));
+}
+
+void Executor::series_copy(Texture& t, uint32_t width, uint32_t height, const char* what) {
+    if (!t.image) return;
+    const bool depth = t.aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
+    const FormatInfo* f = format_info(t.desc.format);
+    if (!depth && (!f || f->block != 1)) return;
+    const bool d16 = t.vk_format == VK_FORMAT_D16_UNORM || t.vk_format == VK_FORMAT_D16_UNORM_S8_UINT;
+    SeriesPart part{"s" + std::to_string(frame_ - series_.first) + "_" + what, series_.used,
+                    std::min(width, static_cast<uint32_t>(t.desc.width)), std::min(height, static_cast<uint32_t>(t.desc.height)),
+                    depth ? (d16 ? 2u : 4u) : static_cast<uint32_t>(f->bytes), t.vk_format};
+    const VkDeviceSize bytes = VkDeviceSize{part.width} * part.height * part.texel;
+    if (!bytes || series_.used + bytes > kSeriesFrames * (24ull << 20)) {
+        NVN_LOG("capture series: %s left out (%ux%u)\n", part.name.c_str(), part.width, part.height);
+        return;
+    }
+    begin();
+    flush_clears(&t);
+    split_why_ = "capture series";
+    barrier();
+    VkBufferImageCopy r{};
+    r.bufferOffset = part.offset;
+    r.imageSubresource = {static_cast<VkImageAspectFlags>(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, 1};
+    r.imageExtent = {part.width, part.height, 1};
+    vkCmdCopyImageToBuffer(cmd_, t.image, VK_IMAGE_LAYOUT_GENERAL, series_.buffer, 1, &r);
+    note_gpu_work();
+    barrier();  // (what the game draws next may write it)
+    series_.used = (part.offset + bytes + 255) & ~VkDeviceSize{255};
+    series_.parts.push_back(std::move(part));
+}
+
+void Executor::series_frame(Texture* presented) {
+    if (!series_.data || frame_ < series_.first) return;
+    if (in_series() && ready_) {
+        const std::string prefix = "s" + std::to_string(frame_ - series_.first);
+        if (presented) {
+            const bool drawn = st_.rt.count == 1 && st_.rt.colors[0] == presented && st_.viewport.width >= 1 && st_.viewport.height >= 1;
+            series_copy(*presented, drawn ? static_cast<uint32_t>(st_.viewport.width) : presented->desc.width,
+                        drawn ? static_cast<uint32_t>(st_.viewport.height) : presented->desc.height, "picture");
+        }
+        if (motion_.velocity_frame == frame_) {
+            series_copy(*motion_.velocity, motion_.size.width, motion_.size.height, "velocity");
+            series_copy(*motion_.depth, motion_.size.width, motion_.size.height, "depth");
+        }
+        if (motion_.effects_frame == frame_) series_copy(*motion_.effects, motion_.size.width, motion_.size.height, "effects");
+        if (motion_.camera_frame == frame_)
+            series_.cameras.emplace_back(prefix + "_camera", std::vector<float>(std::begin(motion_.camera), std::end(motion_.camera)));
+        NVN_LOG("capture series: %s at %.2f ms, velocity %d, effects %d, camera %d\n", prefix.c_str(),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                motion_.velocity_frame == frame_, motion_.effects_frame == frame_, motion_.camera_frame == frame_);
+        if (frame_ + 1 < series_.first + kSeriesFrames) return;
+    }
+    finish(true);
+    wait_all();
+    const std::string dir = "/storage/emulated/0/NieR-volcados/";
+    mkdir(dir.c_str(), 0775);
+    for (const SeriesPart& p : series_.parts)
+        if (FILE* f = fopen((dir + p.name + ".raw").c_str(), "wb")) {
+            const uint32_t header[3] = {p.width, p.height, static_cast<uint32_t>(p.format)};
+            fwrite(header, sizeof header, 1, f);
+            fwrite(series_.data + p.offset, 1, size_t{p.width} * p.height * p.texel, f);
+            fclose(f);
+        }
+    for (const auto& [name, values] : series_.cameras)
+        if (FILE* f = fopen((dir + name + ".raw").c_str(), "wb")) {
+            fwrite(values.data(), sizeof(float), values.size(), f);
+            fclose(f);
+        }
+    NVN_LOG("capture series: %zu pictures written, %.1f MB\n", series_.parts.size(), series_.used / 1048576.0);
+    fflush(stdout);
+    vkDestroyBuffer(vk()->device, series_.buffer, nullptr);
+    vkFreeMemory(vk()->device, series_.memory, nullptr);
+    series_ = {};
 }
 
 // DEPURACIÓN (NIER_VOLCAR_TEX): el nivel 0 entero de una 3D, array o cubemap de 4 bytes por texel (R11G11B10F, R32UI,
@@ -13191,7 +13437,9 @@ void Executor::dump(Texture& t, const std::string& name, uint32_t layer, int for
     // Profundidad: con un mip pedido (los volcados por capa de NIER_VOLCAR_TEX), esa capa; si no, las primeras 4.
     if (t.image && (t.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && t.desc.width > 0 && t.desc.height > 0)
         return dump_depth(t, name, forced_mip >= 0 ? static_cast<int>(layer) : -1);
-    if (t.image && t.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && layer == 0 && forced_mip < 0) dump_raw(t, name);
+    if (t.image && (t.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || t.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT) &&
+        layer == 0 && forced_mip < 0)
+        dump_raw(t, name);  // (the velocity target has signs: a picture would lose them)
     if (!t.image || (t.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || t.desc.width <= 0 || t.desc.height <= 0) return;
     VkContext* c = vk();
     // DEPURACIÓN: las texturas grandes se vuelcan desde un mip más pequeño (que quepa en el staging).
@@ -14001,8 +14249,33 @@ void Executor::report_probe(double frames, double timed) {
             ms(probe::kPresenterBusy), ms(probe::kPace), ms(probe::kFrameLock), ms(probe::kFrameEnd), ms(probe::kIdleFirst),
             ms(probe::kIdleNext), got[probe::kIdleNext].n, got[probe::kIdleFirst].worst, got[probe::kIdleNext].worst);
     NVN_LOG("probe Presenter (ms/frame): %.2f = for the GPU's old present %.2f + for a screen image %.2f + for the lock %.2f (longest "
-            "%.1f) + recording %.2f + presenting %.2f\n", ms(probe::kShow), ms(probe::kShowFence), ms(probe::kShowImage),
-            ms(probe::kShowLock), got[probe::kShowLock].worst, ms(probe::kShowRecord), ms(probe::kShowQueue));
+            "%.1f) + recording %.2f + for the GPU's generated picture %.2f + presenting %.2f (of it, for the queue's lock %.2f)\n", ms(probe::kShow), ms(probe::kShowFence),
+            ms(probe::kShowImage), ms(probe::kShowLock), got[probe::kShowLock].worst, ms(probe::kShowRecord), ms(probe::kShowGenerated), ms(probe::kShowQueue),
+            ms(probe::kShowQueueLock));
+    if (got[probe::kGen].n > 0) {
+        const auto each = [&](probe::Wait w) { return got[w].n > 0 ? got[w].ms / got[w].n : 0.0; };
+        const auto percent = [&](probe::Wait w) { return 100.0 * got[w].n; };
+        NVN_LOG("probe frame generation (ms/frame): %.2f = for the executor's lock %.2f (longest %.1f) + for the queue's %.2f (longest %.1f) "
+                "+ for the GPU's old one %.2f + for a screen image %.2f (longest %.1f) + recording %.2f + submitting %.2f + for the GPU's "
+                "picture before it %.2f + presenting %.2f; %.0f%% of them without the executor's lock%s\n", ms(probe::kGen), ms(probe::kGenLock), got[probe::kGenLock].worst,
+                ms(probe::kGenQueueLock), got[probe::kGenQueueLock].worst, ms(probe::kGenFence), ms(probe::kGenImage),
+                got[probe::kGenImage].worst, ms(probe::kGenRecord), ms(probe::kGenSubmit), ms(probe::kGenBefore), ms(probe::kGenPresent), percent(probe::kGenDirect),
+                NVN_FLAG("no_direct_framegen") ? " (no_direct_framegen)" : "");
+        NVN_LOG("probe generated pictures (per 100 real frames): %.0f made (%.2f ms of GPU each, longest %.2f); none for %.0f warming up, "
+                "%.0f after a hitch, %.0f pace, %.0f GPU busy, %.0f no screen image; %.0f from the game's own motion. On screen: %.0f timed, %.1f ms after their present "
+                "(longest %.1f), %.0f never seen (%.0f real ones); the real one %.1f ms after the generated one (longest %.1f) and %.1f ms after its frame was "
+                "done with (longest %.1f)\n", percent(probe::kGenMade), each(probe::kGenGpu), got[probe::kGenGpu].worst,
+                percent(probe::kGenWarming), percent(probe::kGenHitch), percent(probe::kGenPace), percent(probe::kGenBusy),
+                percent(probe::kGenNoImage), percent(probe::kGenGame), percent(probe::kSeenGenerated), each(probe::kSeenGenerated), got[probe::kSeenGenerated].worst,
+                percent(probe::kSeenDropped), 100.0 * ms(probe::kSeenRealDropped), each(probe::kSeenGap), got[probe::kSeenGap].worst, each(probe::kSeenReal),
+                got[probe::kSeenReal].worst);
+        if (got[probe::kNpuCall].n > 0)
+            NVN_LOG("probe NPU (ms each): %.2f for the GPU to finish the picture (longest %.1f) + %.2f the call (longest %.1f), %.2f of it "
+                    "on the DSP; the Presenter waited %.2f for it (longest %.1f); %.0f%% begun as the frame ended, in %.2f ms of NvnSubmit (longest %.1f)\n",
+                    each(probe::kNpuArrive), got[probe::kNpuArrive].worst, each(probe::kNpuCall), got[probe::kNpuCall].worst, each(probe::kNpuDsp),
+                    each(probe::kNpuWait), got[probe::kNpuWait].worst, percent(probe::kNpuEarly),
+                    each(probe::kNpuPrepare), got[probe::kNpuPrepare].worst);
+    }
     std::string who;
     {
         std::lock_guard lock(probe::g_waiters_mutex);
@@ -14487,6 +14760,7 @@ void Executor::dump_frame(Texture* presented) {
         for (size_t k = 0; k < frame_targets_.size() && k < 32 && (full_trace_ || !(light && *light)); k++)
             dump(*frame_targets_[k], "f" + f + "_rt" + std::to_string(k));
     }
+    series_frame(presented);
     if (const int asked = g_trace_request.exchange(0, std::memory_order_relaxed)) {  // request_trace (detector)
         full_trace_ = asked == 2;
         trace_frame_ = frame_ + 1;
@@ -14510,10 +14784,14 @@ void Executor::dump_frame(Texture* presented) {
             }
             full_trace_ = strstr(mode, "completa") != nullptr;
             unlink(flag.c_str());
-            trace_frame_ = frame_ + 1;
-            traced_draws_ = 0;
-            memset(trace_counts_, 0, sizeof trace_counts_);
-            NVN_LOG("traza del frame %llu\n", static_cast<unsigned long long>(trace_frame_));
+            if (NVN_FLAG("capture_series")) {
+                series_begin();
+            } else {
+                trace_frame_ = frame_ + 1;
+                traced_draws_ = 0;
+                memset(trace_counts_, 0, sizeof trace_counts_);
+                NVN_LOG("traza del frame %llu\n", static_cast<unsigned long long>(trace_frame_));
+            }
         }
     }
     if (frame_ == trace_frame_ + 1 && watch_addr_ && nnsdk::host().watch_writes && getenv("NIER_VIGILAR")) {
@@ -14951,6 +15229,9 @@ void QueueMutex::lock() {
     m_.lock();
 }
 void vk_submit_drain() { g_submits.drain(); }
+void hold_submits(std::chrono::microseconds most) { g_submits.hold(most); }
+void let_submits_go() { g_submits.let_go(); }
+bool submits_held() { return g_submits.held(); }
 
 }  // namespace nvn
 

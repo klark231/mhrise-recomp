@@ -12,6 +12,7 @@
 
 namespace nvn {
 
+struct PresentSource;
 struct Texture;
 struct Window;
 
@@ -32,7 +33,26 @@ int64_t reserved_ns();
 int64_t spacing_ns();
 // Devuelve cuándo presentó el generado (steady_clock en ns, CLOCK_MONOTONIC), o 0 si no hubo; en *id, su presentID
 // de VK_GOOGLE_display_timing (impar).
-int64_t present_generated(Window& w, Texture* t, uint32_t* id = nullptr);
+// source (commands.h: hold_present): the picture to read without executor_mutex(), and vk_queue_mutex() only around each
+// submit and present; nullptr: t, with both locks throughout. frame: which of the game's (commands.h: frame_number).
+// ask: with one picture a frame and no target, when it's to be shown (its presentID, now, the screen's refresh; 0: as soon as it can).
+using Ask = int64_t (*)(uint32_t id, int64_t now, int64_t refresh_ns);
+int64_t present_generated(Window& w, Texture* t, uint32_t* id = nullptr, const PresentSource* source = nullptr,
+                          uint64_t frame = ~0ull, Ask ask = nullptr);
+// Frame generation with work outside the GPU (the built-in generator's motion search on the NPU, npu.h): that can go on while
+// the Presenter is on the last frame and NvnSubmit sleeps for the frame limit. wants_early(): this is such a one. prepare(): on
+// NvnSubmit, as the frame ends, its picture to the GPU and then to the NPU; present_generated of the same source goes on from
+// there. It waits for the last frame's present_generated, as far as the generated picture being on the queue.
+// handed_over: with true as NvnSubmit gives a frame to the Presenter; with false when that's done with it.
+bool wants_early();
+void prepare(Window& w, const PresentSource& source);
+void handed_over(bool given);
+// Android's vkQueuePresentKHR waits for the GPU to be done with the picture presented before (queueBuffer, for the fence of
+// the last buffer), and with two a frame it's seldom done: with the queue's lock taken, none of the game's submissions
+// would get through meanwhile. So, without that lock, before each present: wait_presented() waits for it (100 ms at most).
+// presented: the fence of the real picture just presented (null: none to wait for). All on the presenting thread.
+void presented(VkFence done);
+void wait_presented();
 
 }  // namespace lsfg
 }  // namespace nvn

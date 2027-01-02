@@ -27,8 +27,10 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
+import java.util.function.Supplier;
 
 
 // Settings menu drawn over the game, styled after the game's own menus: dark wine panels with a bronze border, gold
@@ -306,13 +308,35 @@ final class SettingsMenu {
                         "GPU 来不及完成一帧时逐级降低分辨率，有余力时再升高。标准：最低为基础分辨率的 73%，从满分辨率开始。宽范围：最低为一半，每次加载后从低分辨率开始，GPU 跟得上时逐步升高（适合停在 73% 的弱机）。关闭：固定为基础分辨率。立即生效。"),
                 new String[] {tr("Standard (73-100 %)", "标准（73-100%）"), tr("Wide (50-100 %)", "宽范围（50-100%）"), tr("Off", "关")},
                 new String[] {null, "dynres_wide", "no_dynamic_resolution"});
-        exclusive(tr("Upscaler", "超分辨率"),
+        final String[] scalers = {null, "sgsr", "no_fsr"};
+        choice(tr("Upscaler", "超分辨率"),
                 tr("How the 720p picture is taken to the screen. FSR 1 (AMD): two passes, the sharpest. SGSR 1 (Qualcomm's "
                         + "Snapdragon Game Super Resolution): one pass straight to the screen, lighter on the GPU, on any "
                         + "phone. Linear: a plain scale, the cheapest. Applies at once.",
                         "画面放大至屏幕的方式。FSR 1（AMD）：两次处理，最清晰。SGSR 1（高通骁龙游戏超分）：一次处理直接输出到屏幕，GPU 开销更低，适用于所有手机。"
                         + "线性：普通缩放，开销最低。立即生效。"),
-                new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, new String[] {null, "sgsr", "no_fsr"});
+                new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, () -> scaler(scalers), v -> {
+                    for (int i = 1; i < scalers.length; i++) put(scalers[i], i == v);
+                    build();  // (SGSR 1's own rows come or go)
+                });
+        if (scaler(scalers) == 1) {
+            slider("sgsr_edge_threshold", SGSR_THRESHOLDS, 8, tr("SGSR edge threshold", "SGSR 边缘阈值"),
+                    tr("Default: 8 (Qualcomm's own). How strong an edge has to be for SGSR to sharpen it; anything weaker is "
+                            + "scaled smoothly. Lower: fainter detail is sharpened too, noise with it, for a little more GPU. "
+                            + "Higher: softer and lighter; from about 100 little is sharpened, and at 510 nothing. Applies within "
+                            + "a second of letting go.",
+                            "默认值：8（高通默认）。边缘强度达到该值时 SGSR 才会锐化，更弱的部分仅平滑缩放。调低：更细微的细节（包括噪点）也会被锐化，GPU 开销略增；调高：画面更柔和、开销更低，约 100 以上很少锐化，510 时完全不锐化。松手后一秒内生效。"));
+            slider("sgsr_edge_sharpness", SGSR_SHARPNESS, 2, tr("SGSR edge sharpness", "SGSR 边缘锐度"),
+                    tr("Default: 2 (Qualcomm's own). How much SGSR sharpens the edges it finds. Lower: softer, and blurry below 1. "
+                            + "Higher: crisper, but edges can shimmer or turn jagged, more so at a low base resolution; the higher "
+                            + "it is, the less each step adds. Applies within a second of letting go.",
+                            "默认值：2（高通默认）。SGSR 对边缘的锐化强度。调低：更柔和，低于 1 时会模糊；调高：更锐利，但边缘可能闪烁或出现锯齿，基础分辨率较低时更明显；数值越高，每级的变化越小。松手后一秒内生效。"));
+            slider("sgsr_edge_cap", SGSR_CAPS, 23, tr("SGSR sharpening limit", "SGSR 锐化上限"),
+                    tr("Default: 23 (Qualcomm's own). The most SGSR may brighten or darken a pixel, out of 255. Higher: strong, "
+                            + "high-contrast edges get crisper, but more jagged, with more shimmer in motion. Lower: gentler. "
+                            + "255: no limit. Applies within a second of letting go.",
+                            "默认值：23（高通默认）。SGSR 对单个像素亮度的最大改变量（满值 255）。调高：高对比度的强边缘更锐利，但锯齿和移动时的闪烁更明显；调低：更柔和；255 为不限制。松手后一秒内生效。"));
+        }
         choice(tr("Picture filter", "画面滤镜"),
                 tr("A look over the whole picture. Balanced: a little sharper and livelier. Sharpen: detail only. "
                         + "Clarity: local contrast for the game's soft look. Vivid: stronger colour. Cinematic: soft "
@@ -344,6 +368,32 @@ final class SettingsMenu {
                     int n = v == null ? 65 : parseInt(v);
                     return n < 50 ? 0 : n < 85 ? 1 : 2;
                 }, v -> ini.set("filter_strength", v == 1 ? null : v == 0 ? "35" : "100"));
+
+        header(tr("Motion blur", "动态模糊"));
+        toggle(tr("Motion blur", "动态模糊"),
+                tr("Blurs what moves fast, by how far it really moved since the last frame: swung weapons, monsters, flying "
+                        + "debris. It makes 30 fps look smoother. The interface is never blurred, and smoke, sparks and other "
+                        + "effects don't blur by themselves. Costs about half a millisecond of GPU per frame, nothing when Off. "
+                        + "Applies within a second.",
+                        "按物体自上一帧以来的实际移动距离，对快速移动的物体进行模糊：挥动的武器、怪物、飞溅的碎块等，使 30 帧看起来更流畅。界面不会被模糊，烟雾、火花等特效自身不产生模糊。"
+                        + "每帧约增加 0.5 毫秒 GPU 开销，关闭时无开销。一秒内生效。"),
+                () -> has("motion_blur") ? 1 : 0, v -> {
+                    put("motion_blur", v != 0);
+                    build();  // (its own rows come or go)
+                });
+        if (has("motion_blur")) {
+            slider("motion_blur_strength", BLUR_STRENGTHS, 50, tr("Motion blur strength", "动态模糊强度"),
+                    tr("Default: 50. How long the blur is, as a share of the movement between two frames: 50 is a film camera's, "
+                            + "100 the whole movement. With 2x frame generation, about half as much looks the same. Applies "
+                            + "within a second of letting go.",
+                            "默认值：50。模糊长度占两帧之间移动距离的百分比：50 相当于电影摄影机，100 为全部移动距离。开启 2 倍补帧时，约一半的数值效果相近。松手后一秒内生效。"));
+            flag(tr("Blur from camera movement", "镜头移动模糊"),
+                    tr("Off: turning or moving the camera leaves the picture sharp, and so does what the camera follows, like your "
+                            + "running hunter; only what moves by itself blurs. On: the whole picture blurs when the camera "
+                            + "moves, for 1 to 1.5 ms more GPU while it does. Applies within a second.",
+                            "关闭：转动或移动镜头时画面保持清晰，镜头跟随的对象（如奔跑中的猎人）也保持清晰，只有自身移动的物体才会模糊。开启：镜头移动时整个画面都会模糊，期间每帧增加约 1 至 1.5 毫秒 GPU 开销。一秒内生效。"),
+                    "motion_blur_camera", false);
+        }
 
         header(tr("Picture", "图像"));
         final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps", "fps_90", "fps_120"};
@@ -656,6 +706,21 @@ final class SettingsMenu {
                 else Drivers.deleteTree(lsfg40);
             });
         }
+        // Only the built-in one can: lsfg/npu.cpp. Where the NPU can't be used the game goes on with the GPU (its log says why)
+        exclusive(tr("Motion source", "运动数据来源"),
+                (own && !mako ? "" : tr("Only for the built-in generator: choose it under Generator first. ", "仅适用于内置算法，请先在“帧生成算法”中选择内置。"))
+                        + tr("How the generator learns what moved where between two frames. GPU search: it compares the pictures. ",
+                        "帧生成算法如何得知两帧之间的运动。GPU 估计：由 GPU 对比画面得出。")
+                        + tr("NPU search (Snapdragon phones): that comparison, most of the work, goes to the phone's AI processor. "
+                        + "The pictures look the same and the GPU has far less to do, which leaves room for a higher Quality Preset; each "
+                        + "picture can reach the screen a little later, more so with the higher presets. If the phone doesn't let the "
+                        + "game use its NPU, the GPU does it. Applies at once.", "NPU 估计（骁龙手机）：将占大部分开销的运动估计交给手机的 AI 处理器。画面效果相同，"
+                        + "GPU 负载大幅降低，可选用更高的质量预设；画面显示可能略有延迟，预设越高越明显。若手机不允许游戏使用 NPU，则仍由 GPU 处理。立即生效。")
+                        + tr(" Game's motion: uses the movement the game itself draws instead of looking for it, so weapons, monsters and "
+                        + "the HUD stay whole; no NPU needed. Menus and videos still use the GPU search, the only place the Quality Preset matters then.", "游戏运动数据：直接使用游戏自身绘制的运动信息，"
+                        + "无需再估计，武器、怪物和 HUD 更完整，也不需要 NPU。菜单和视频仍由 GPU 估计，质量预设此时仅对它们生效。"),
+                new String[] {tr("GPU search", "GPU 估计"), tr("NPU search (experimental)", "NPU 估计（实验性）"), tr("Game's motion (experimental)", "游戏运动数据（实验性）")},
+                new String[] {null, "fg_npu", "fg_vectors"});
         if (!makoFiles)
             note(tr("MAKO-FG (experimental): put weights.bin and transport.spv from the MAKO-FG V1.24 release "
                     + "(github.com/eugeniosegala/MAKO-FG, not included: CC BY-NC 4.0, non-commercial use only) in the "
@@ -2627,6 +2692,89 @@ final class SettingsMenu {
         list.addView(r);
     }
 
+    // SGSR 1's three values (runtime: nvn/fsr.cpp, draw_sgsr, with the same limits). The threshold's steps grow with it: what
+    // changes the picture most is at the low end
+    private static final float[] SGSR_THRESHOLDS = {0.1f, 0.25f, 0.5f, 0.75f, 1, 1.5f, 2, 2.5f, 3, 3.5f, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        14, 15, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 56, 64, 80, 96, 128, 160, 192, 256, 320, 384, 448, 510};
+    private static final float[] BLUR_STRENGTHS = {5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100};  // (%)
+    private static final float[] SGSR_SHARPNESS = new float[114], SGSR_CAPS = new float[68];
+    static {
+        for (int i = 0; i < 100; i++) SGSR_SHARPNESS[i] = (i + 1) / 10f;  // (to 10; then 11 to 20 and up to 50)
+        for (int i = 100; i < 110; i++) SGSR_SHARPNESS[i] = i - 89;
+        System.arraycopy(new float[] {25, 30, 40, 50}, 0, SGSR_SHARPNESS, 110, 4);
+        for (int i = 0; i < 40; i++) SGSR_CAPS[i] = i + 1;  // (to 40; then by 5 to 100, by 10 to 250, and 255)
+        for (int i = 40; i < 52; i++) SGSR_CAPS[i] = 45 + (i - 40) * 5;
+        for (int i = 52; i < 67; i++) SGSR_CAPS[i] = 110 + (i - 52) * 10;
+        SGSR_CAPS[67] = 255;
+    }
+
+    // A number of mhr.ini on a bar with these steps (ascending), and − and + for the next one. What's shown follows the
+    // finger; it's saved when that lets go (each save writes the file). The default leaves no line in it. A value between
+    // steps, typed into the file, is shown as it is.
+    private void slider(String name, float[] steps, float def, String title, String help) {
+        final int last = steps.length - 1;
+        TextView value = text("", 16, GOLD, false);
+        LinearLayout r = rowView(title, value, help);
+        LinearLayout line = (LinearLayout) r.getChildAt(0);
+        TextView minus = smallButton("−"), plus = smallButton("+");
+        line.addView(minus, 1, new LinearLayout.LayoutParams(dp(40), dp(36)));
+        line.addView(plus, 3, new LinearLayout.LayoutParams(dp(40), dp(36)));
+        SeekBar bar = new SeekBar(activity);
+        Supplier<Float> get = () -> iniFloat(name, steps[0], steps[last], def);
+        Consumer<Float> label = v -> value.setText(plain(v) + (v == def ? tr(" (default)", "（默认）") : ""));
+        Runnable show = () -> {
+            final float v = get.get();
+            int at = 0;
+            for (int i = 1; i <= last; i++)
+                if (Math.abs(steps[i] - v) < Math.abs(steps[at] - v)) at = i;
+            bar.setProgress(at);
+            label.accept(v);
+        };
+        IntConsumer save = i -> {
+            if (steps[i] != get.get()) {
+                ini.set(name, steps[i] == def ? null : plain(steps[i]));
+                changed();
+            }
+            show.run();
+        };
+        bar.setMax(last);
+        show.run();
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private boolean held;
+            @Override
+            public void onProgressChanged(SeekBar b, int i, boolean user) {
+                if (!user) return;
+                label.accept(steps[i]);
+                if (!held) save.accept(i);  // (a controller's or keyboard's arrows)
+            }
+            @Override public void onStartTrackingTouch(SeekBar b) { held = true; }
+            @Override
+            public void onStopTrackingTouch(SeekBar b) {
+                held = false;
+                save.accept(b.getProgress());
+            }
+        });
+        bar.setPadding(dp(22), dp(4), dp(22), dp(12));
+        goldBar(bar);
+        r.addView(bar, 1);
+        minus.setOnClickListener(x -> {
+            int i = last;
+            while (i > 0 && steps[i] >= get.get()) i--;
+            save.accept(i);
+        });
+        plus.setOnClickListener(x -> {
+            int i = 0;
+            while (i < last && steps[i] <= get.get()) i++;
+            save.accept(i);
+        });
+        list.addView(r);
+    }
+
+    // 8 and 0.25, not 8.0 and 2.5E-1
+    private static String plain(float v) {
+        return new java.math.BigDecimal(Float.toString(v)).stripTrailingZeros().toPlainString();
+    }
+
     // ---- game switches --------------------------------------------------------------------------------------------------
 
     static File gameFolder(GameActivity a) {
@@ -2684,12 +2832,12 @@ final class SettingsMenu {
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
         "ldn_mitm", "ldn_diagnostics",
-        "watch_more", "no_watch_more", "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
+        "watch_more", "no_watch_more", "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "fg_npu", "fg_vectors", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "spirv_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "fps_90", "fps_120", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "sgsr", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
-        "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
+        "model_detail_lowest", "model_detail_min", "motion_blur", "motion_blur_camera", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
         "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",
         "no_gpu_occlusion", "no_int_attribs", "no_lens_flare", "no_motion_blur", "no_quad_derivatives", "no_readback_copies",
@@ -2708,6 +2856,23 @@ final class SettingsMenu {
         } catch (NumberFormatException ignored) {
         }
         return def;
+    }
+
+    private float iniFloat(String name, float lo, float hi, float def) {
+        try {
+            final String v = ini.get(name);
+            final float n = v == null ? 0 : Float.parseFloat(v.trim());
+            if (n > 0) return Math.max(lo, Math.min(hi, n));  // (0 or less: as if it weren't there, like the game)
+        } catch (NumberFormatException ignored) {
+        }
+        return def;
+    }
+
+    // Which of an upscaler's switches is on (0: none)
+    private int scaler(String[] files) {
+        for (int i = files.length - 1; i > 0; i--)
+            if (has(files[i])) return i;
+        return 0;
     }
 
     private boolean has(String name) {

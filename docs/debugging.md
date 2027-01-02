@@ -16,6 +16,8 @@
   (`pipelines del driver`), shaders translated, copies to mirrors (`copia a espejos`), texture uploads.
 - **`perfil …`** (only with `perf_stats` or `verbose_log`): where the executor's time goes per frame (textures,
   pipeline, descriptors, state, vertices, draw), compute work, write-backs (`devueltos de overlays`, `entregados`).
+- **`ready margin …, screen times: …`** (`perf_stats` with frame generation on): when each picture was handed over and when the screen
+  showed it, one row per real frame. What the numbers are is above `ScreenTimes` in `window.cpp`.
 - Crashes print the registers, `main+offset` addresses and a backtrace.
 
 `verbose_log` writes line by line (so nothing is lost if it crashes) and adds a watchdog that prints every thread's
@@ -41,7 +43,12 @@ The frame goes to `/storage/emulated/0/NieR-volcados/`:
 | `fNNNN_rtK.ppm`, `_a.pgm` | Render target K: colour, and alpha as greyscale. |
 | `fNNNN_rtK_p16.pgm` | A depth target as 16-bit greyscale. |
 | `fNNNN_rtK_cL…` | Layer L of an array target, such as the shadow cascades. |
-| `fNNNN_rtK.raw` | Raw bytes, for formats with no picture. |
+| `fNNNN_rtK.raw` | Raw texels after a 12-byte header (width, height, VkFormat): R11G11B10F and RGBA16F targets, the velocity among them. |
+
+With `capture_series = 1` in `mhr.ini` (live, not in the menu) a capture is five frames in a row instead, made without
+stopping the game between them and without motion blur, for working on frame generation: `sN_picture`, `sN_scene` (before
+the interface), `sN_velocity`, `sN_depth`, `sN_effects` (the mask of smoke, sparks…), all `.raw` as above, and
+`sN_camera.raw` (88 floats: the view-projection at 0, last frame's at 72, column major). No commands in the log then.
 
 In the log, that frame's commands start with `F `:
 

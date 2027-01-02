@@ -75,6 +75,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/lsfg/framegen.cpp
   src/nnsdk/nvn/lsfg/mako.cpp
   src/nnsdk/nvn/lsfg/motion.cpp
+  src/nnsdk/nvn/lsfg/npu.cpp
   src/nnsdk/nvn/state.cpp
   src/nnsdk/nvn/procs.cpp
   src/nnsdk/nvn/program.cpp
@@ -85,6 +86,8 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/window.cpp
   src/nnsdk/nvn/hud.cpp
   src/nnsdk/nvn/filters.cpp
+  src/nnsdk/nvn/game_motion.cpp
+  src/nnsdk/nvn/motion_blur.cpp
   src/nnsdk/nvn/fsr.cpp
   src/nnsdk/os.cpp
   src/nnsdk/vi.cpp
